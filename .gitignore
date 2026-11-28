@@ -1,0 +1,36 @@
+# Python / virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local tool caches
+.uv-cache/
+.tiktoken-cache/
+
+# IDE / local metadata
+.idea/
+.agents/
+.codex/
+
+# Large raw archives and extracted video dataset
+MELD.Raw/
+MELD.Raw*.tar.gz
+
+# Generated screenplay outputs
+screenplays/converted_chunks/cleaned/
+screenplays/converted_chunks/clean_agent_logs/
+screenplays/converted_chunks/friends_episode_token_counts.csv
+screenplays/converted_chunks/friends_episode_token_summary.json
+
+# OS noise
+.DS_Store
+Thumbs.db
+_tmp_*.md
+/screenplays/markitdown/
+
+# TypeScript runtime and local smoke runs
+node_modules/
+dist/
+.runs/
+.env
+.env.*

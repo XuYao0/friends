@@ -1,0 +1,11 @@
+{
+  "name":"offline_demo",
+  "data":{"plugin":"json","options":{"path":"../examples/dialogue.json"}},
+  "memory":{"plugin":"tree","options":{"blockSize":2,"maxRecordChars":500}},
+  "retrieval":{"plugin":"recent"}, "reader":{"plugin":"meld"}, "prompt":{"plugin":"meld"},
+  "policies":{"shared":{"provider":"mock","version":"smoke-v1"}},
+  "roles":{"writer":"shared","merger":"shared","reader":"shared"},
+  "trainableRoles":["writer","merger","reader"],
+  "localWindow":2,"seed":1,"checkpointEvery":2,
+  "budget":{"maxCalls":100,"maxTokens":100000,"maxToolRounds":2,"maxEvidenceChars":3000}
+}

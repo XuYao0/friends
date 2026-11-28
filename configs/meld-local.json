@@ -1,0 +1,50 @@
+{
+  "name": "meld_local",
+  "data": {
+    "plugin": "meld-sqlite",
+    "options": {
+      "path": "../../experiment/MELD_Friends_DB/meld_friends.sqlite3",
+      "split": "train",
+      "limitTargets": 20
+    }
+  },
+  "memory": {
+    "plugin": "none"
+  },
+  "retrieval": {
+    "plugin": "recent"
+  },
+  "reader": {
+    "plugin": "meld"
+  },
+  "prompt": {
+    "plugin": "meld"
+  },
+  "policies": {
+    "shared": {
+      "provider": "openai-responses",
+      "version": "gpt-6-luna-low-unpinned",
+      "options": {
+        "model": "gpt-6-luna",
+        "apiKeyEnv": "OPENAI_API_KEY",
+        "reasoningEffort": "low",
+        "maxOutputTokens": 2048
+      }
+    }
+  },
+  "roles": {
+    "writer": "shared",
+    "merger": "shared",
+    "reader": "shared"
+  },
+  "trainableRoles": [],
+  "localWindow": 12,
+  "seed": 1,
+  "checkpointEvery": 20,
+  "budget": {
+    "maxCalls": 1000,
+    "maxTokens": 1000000,
+    "maxToolRounds": 2,
+    "maxEvidenceChars": 8000
+  }
+}

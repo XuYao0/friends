@@ -1,0 +1,16 @@
+{
+  "observations": [
+    {"id":"s1","order":1,"season":1,"episode":1,"scene":"cafe","speaker":"A","text":"I was promised the job, then they gave it to someone else."},
+    {"id":"s2","order":2,"season":1,"episode":1,"scene":"cafe","speaker":"B","text":"I am sorry. You worked hard for it."},
+    {"id":"s3","order":3,"season":1,"episode":1,"scene":"home","speaker":"A","text":"I am still angry about yesterday."},
+    {"id":"s4","order":4,"season":1,"episode":2,"scene":"home","speaker":"B","text":"They called to apologize and offered another interview."},
+    {"id":"s5","order":5,"season":1,"episode":2,"scene":"home","speaker":"A","text":"I am happy we can try again."},
+    {"id":"s6","order":6,"season":1,"episode":2,"scene":"home","speaker":"B","text":"Great!"}
+  ],
+  "targets": [
+    {"id":"demo:3","observationId":"s3","start":0,"end":32,"speaker":"A","text":"I am still angry about yesterday."},
+    {"id":"demo:5","observationId":"s5","start":0,"end":27,"speaker":"A","text":"I am happy we can try again."}
+  ],
+  "labels":{"demo:3":"anger","demo:5":"joy"},
+  "provenance":{"synthetic":true,"purpose":"software smoke test only, not an ERC result"}
+}
