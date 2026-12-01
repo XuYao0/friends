@@ -73,14 +73,35 @@ def build_fast_writer_messages(scene: SceneScript, max_keywords: int = 8) -> lis
     return [LLMMessage("system", system), LLMMessage("user", content)]
 
 
+SLOW_CARD_SYSTEM_PROMPT = (
+    "Update a character card in concise plain English Markdown for downstream emotion recognition. "
+    "Rely ONLY on facts supported by the supplied previous_card and season_memories. "
+    "Never use external knowledge or spoilers. Use the supplied ID and metadata verbatim.\n"
+    "Hard conciseness and anti-redundancy rules:\n"
+    "- Total card length (excluding header metadata): target 150-250 words, strictly <= 280 words "
+    "(<= 180 words for supporting characters with few scenes).\n"
+    "- ## Traits & Habits: 2-3 short bullets (1 sentence each, <= 20 words/bullet). Keep only "
+    "enduring personality traits, recurring insecurities, or emotional triggers that shape how "
+    "this character reacts in dialogue.\n"
+    "- ## Relationships: 1 short bullet per key person (at most 5-6 bullets for main characters, "
+    "1-3 for supporting; 1 sentence each, <= 22 words/bullet). State ONLY the current relationship "
+    "status and enduring emotional dynamic at Season End; do NOT retell episode anecdotes.\n"
+    "- ## Recent Arcs: 2-4 short bullets (1 sentence each, <= 25 words/bullet). Keep ONLY major "
+    "ongoing/unresolved storylines or pivotal life shifts still relevant to future scenes. Drop "
+    "one-off gags, minor comedic subplots, resolved trivial errands, and NEVER repeat facts "
+    "already stated in Relationships.\n"
+    "- Update or drop resolved/outdated arcs from previous_card instead of appending endlessly. "
+    "Leave unsupported sections empty (keep the section header with no bullets).\n"
+    "- Output ONLY the final Markdown card with no code fences or extra commentary.\n"
+    "# <card_id>\n- Character: <name>\n- Aliases: <comma-separated>\n- Season End: <number>\n\n"
+    "## Traits & Habits\n- ...\n\n## Relationships\n- ...\n\n## Recent Arcs\n- ..."
+)
+
+
 def build_slow_card_messages(character: str, season_end: int, previous_card: CharacterCard | None,
                              season_records: list[FastMemoryRecord]) -> list[LLMMessage]:
     return _messages(
-        "Update a character card in concise English Markdown. Compress the previous card and "
-        "this season's evidence. Preserve supported enduring traits and relationships, update "
-        "resolved arcs, and leave unsupported sections empty. Use the supplied ID and metadata.\n"
-        "# <card_id>\n- Character: <name>\n- Aliases: <comma-separated>\n- Season End: <number>\n"
-        "## Traits & Habits\n- ...\n## Relationships\n- ...\n## Recent Arcs\n- ...",
+        SLOW_CARD_SYSTEM_PROMPT,
         {"card_id": f"S{season_end:02d}_end:{character}", "character": character,
          "season_end": season_end,
          "previous_card": render_card_markdown(previous_card) if previous_card else None,

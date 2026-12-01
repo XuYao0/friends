@@ -1,0 +1,15 @@
+# GPU training dependencies for Route 2 7B Linear-Head Scorer (A100-40GB / AutoDL).
+# Note: On AutoDL / cloud GPU images, keep the image's CUDA-matched PyTorch install
+# when torch>=2.4.0 is already available.
+torch>=2.4.0
+transformers>=4.46.0
+peft>=0.13.0
+accelerate>=1.0.0
+safetensors>=0.4.5
+tokenizers>=0.20.0
+sentencepiece>=0.2.0
+huggingface_hub>=0.26.0
+modelscope>=1.19.0
+
+# Optional speedup (Ampere+ / A100-40GB); automatically falls back to PyTorch SDPA if absent:
+# pip install flash-attn>=2.6.3 --no-build-isolation
