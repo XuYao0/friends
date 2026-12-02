@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import json
 import math
 from pathlib import Path
@@ -261,8 +262,10 @@ def pass_results(stage, rows, out_dir, *, run_key, generate, gold, batch_size, w
     batches = pack_zero_same_episode_batches(pending, batch_size)
     # Only reuse a single CODEX_HOME for single-worker runs; parallel workers must each use
     # an isolated temp CODEX_HOME (matching 023/run_build_concise_slow.py) to avoid lock/429 stalls.
-    with TemporaryDirectory(prefix="step1b-codex-", dir="/var/tmp") as shared, ThreadPoolExecutor(max_workers=workers) as pool:
-        shared_dir = Path(shared) if workers == 1 else None
+    shared_ctx = (TemporaryDirectory(prefix="step1b-codex-", dir="/var/tmp")
+                  if workers == 1 else nullcontext(None))
+    with shared_ctx as shared, ThreadPoolExecutor(max_workers=workers) as pool:
+        shared_dir = Path(shared) if shared is not None else None
         futures = [pool.submit(attempt, group, shared_dir) for group in batches]
         for future in as_completed(futures):
             done.update((answer["sample_id"], answer) for answer in future.result())
