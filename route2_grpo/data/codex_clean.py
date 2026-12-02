@@ -229,6 +229,7 @@ def run_clean_codex(
     event_errors: list[str] = []
     if timed_out:
         event_errors.append(f"timeout_after_{timeout_s}s")
+        _note_rate_limit_cooldown(30.0)
 
     for line in io.StringIO(stdout_str):
         line_s = line.strip()

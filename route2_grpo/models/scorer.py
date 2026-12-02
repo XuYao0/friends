@@ -847,7 +847,10 @@ def disable_backbone_training_hooks(module: Any) -> None:
             continue
         seen.add(id(obj))
         if hasattr(obj, "disable_input_require_grads") and callable(obj.disable_input_require_grads):
-            obj.disable_input_require_grads()
+            try:
+                obj.disable_input_require_grads()
+            except AttributeError:
+                pass
         if hasattr(obj, "gradient_checkpointing_disable") and callable(obj.gradient_checkpointing_disable):
             obj.gradient_checkpointing_disable()
 

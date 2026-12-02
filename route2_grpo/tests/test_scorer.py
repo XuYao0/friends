@@ -474,6 +474,27 @@ class ScorerPurePythonTests(unittest.TestCase):
         self.assertEqual(sc.resolve_attn_implementation("auto", torch_dtype="float32"), "sdpa")
         self.assertEqual(sc.resolve_attn_implementation("sdpa"), "sdpa")
 
+    def test_disable_backbone_training_hooks_ignores_missing_hook(self) -> None:
+        class _DummyBase:
+            def __init__(self) -> None:
+                self.gc_disabled = 0
+
+            def disable_input_require_grads(self) -> None:
+                # Matches transformers.PreTrainedModel behavior when enable_input_require_grads
+                # was never called (e.g. --no-gradient-checkpointing) or already removed.
+                raise AttributeError("'Qwen2Model' object has no attribute '_require_grads_hook'")
+
+            def gradient_checkpointing_disable(self) -> None:
+                self.gc_disabled += 1
+
+        class _DummyWrapper:
+            def __init__(self, base: _DummyBase) -> None:
+                self.backbone = base
+
+        base = _DummyBase()
+        sc.disable_backbone_training_hooks(_DummyWrapper(base))
+        self.assertEqual(base.gc_disabled, 1)
+
     def test_merge_oof_metrics_and_129_episode_bootstrap(self) -> None:
         rng = random.Random(7)
         per_fold_rows: dict[int, list[dict]] = {0: [], 1: [], 2: []}

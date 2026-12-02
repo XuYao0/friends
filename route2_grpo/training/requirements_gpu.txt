@@ -2,9 +2,9 @@
 # Note: On AutoDL / cloud GPU images, keep the image's CUDA-matched PyTorch install
 # when torch>=2.4.0 is already available.
 torch>=2.4.0
-transformers>=4.46.0
-peft>=0.13.0
-accelerate>=1.0.0
+transformers>=4.46.0,<5.0.0
+peft>=0.13.0,<0.16.0
+accelerate>=1.0.0,<2.0.0
 safetensors>=0.4.5
 tokenizers>=0.20.0
 sentencepiece>=0.2.0
