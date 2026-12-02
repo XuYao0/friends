@@ -21,7 +21,11 @@ if str(FRIENDS) not in sys.path:
 from memory_engine.prompts import EMOTIONS
 from memory_engine.store import _directory_lock
 from route2_grpo.models import recognizer as rec
-from route2_grpo.models.scorer import _cast_trainable_params_to_fp32, disable_backbone_training_hooks
+from route2_grpo.models.scorer import (
+    _cast_trainable_params_to_fp32,
+    disable_backbone_training_hooks,
+    load_fp32_adapter,
+)
 from route2_grpo.protocol.episode_manifest import digest, file_hash, read_json, require, write_json
 from route2_grpo.training import infer_recognizer_oof as infer
 from route2_grpo.training.export_dialog_scorer_data import iter_jsonl, write_jsonl_atomic
@@ -90,8 +94,8 @@ def load_policy_and_ref_peft(base_path, policy_adapter_dir, ref_adapter_dir):
     config = LoraConfig.from_pretrained(policy_adapter_dir)
     config.inference_mode = False
     model = PolicyAndReference(base, config, adapter_name="policy")
-    model.load_adapter(policy_adapter_dir, adapter_name="policy", is_trainable=True)
-    model.load_adapter(ref_adapter_dir, adapter_name="sft_ref", is_trainable=False)
+    load_fp32_adapter(model, policy_adapter_dir, "policy", is_trainable=True)
+    load_fp32_adapter(model, ref_adapter_dir, "sft_ref", is_trainable=False)
     model.set_adapter("policy")
     _cast_trainable_params_to_fp32(model)
     return model.eval()
@@ -390,12 +394,14 @@ def _publish(model, tokenizer, output, parent, run, log, rows):
     expected = _validation_logits(model, probe)
     with TemporaryDirectory(dir=output.parent) as tmp:
         stage = _save_policy(model, Path(tmp))
-        model.load_adapter(stage, adapter_name="reload_check", is_trainable=False)
+        load_fp32_adapter(model, stage, "reload_check", is_trainable=False)
         model.set_adapter("reload_check")
-        diff = (_validation_logits(model, probe).float() - expected.float()).abs().max().item()
-        require(diff == 0., f"GRPO adapter reload logits mismatch: {diff}")
-        model.set_adapter("policy")
-        model.delete_adapter("reload_check")
+        try:
+            diff = (_validation_logits(model, probe).float() - expected.float()).abs().max().item()
+            require(diff == 0., f"GRPO adapter reload logits mismatch: {diff}")
+        finally:
+            model.set_adapter("policy")
+            model.delete_adapter("reload_check")
         hashes = dict(adapter_sha256=file_hash(stage / "adapter_model.safetensors"),
                       adapter_config_sha256=file_hash(stage / "adapter_config.json"), reload_max_abs_diff=diff)
         # The 026 reader checks data_sha256 against the *parent SFT* corpus.

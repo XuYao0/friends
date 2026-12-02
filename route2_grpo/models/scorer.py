@@ -861,6 +861,40 @@ def _cast_trainable_params_to_fp32(module: Any) -> None:
             param.data = param.data.to(dtype=torch.float32)
 
 
+def load_fp32_adapter(
+    model: Any,
+    adapter_dir: str | Path,
+    adapter_name: str,
+    *,
+    is_trainable: bool = False,
+) -> Any:
+    """Register and upcast a LoRA adapter to FP32 before loading safetensors weights.
+
+    In PEFT 0.14 on a BF16 backbone, calling ``model.load_adapter`` for an unseen adapter
+    name allocates the adapter parameters in BF16, copies FP32 checkpoint weights into
+    those BF16 buffers (truncating precision), and only upcasts to FP32 afterward.
+    Pre-adding and upcasting to FP32 first matches ``PeftModel.from_pretrained`` and
+    preserves exact bit-for-bit FP32 weights.
+    """
+    _require_hf_peft()
+    from peft import LoraConfig
+
+    path = str(adapter_dir)
+    if adapter_name not in model.peft_config:
+        cfg = LoraConfig.from_pretrained(path)
+        cfg.inference_mode = not is_trainable
+        model.add_adapter(adapter_name, cfg)
+    for key, param in model.named_parameters():
+        if (f".{adapter_name}." in key or key.endswith(f".{adapter_name}")) and param.dtype != torch.float32:
+            param.data = param.data.to(dtype=torch.float32)
+    return model.load_adapter(
+        path,
+        adapter_name=adapter_name,
+        is_trainable=is_trainable,
+        autocast_adapter_dtype=True,
+    )
+
+
 def build_lora_scorer(
     model_name_or_path: str | Path,
     *,

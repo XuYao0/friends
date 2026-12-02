@@ -72,12 +72,17 @@ class ThreeFoldSharedScorer:
             sc.validate_head_metadata(head, expected_fold=fold, expected_protocol_sha256=expected_protocol_sha256)
             require(head["mode"] == "memory" and head["hidden_size"] == backbone.config.hidden_size,
                     f"Wrong memory scorer head for fold {fold}")
-            kwargs = dict(adapter_name=f"fold{fold}", is_trainable=False, autocast_adapter_dtype=True)
             if fold == 0:
-                shared = PeftModel.from_pretrained(backbone, str(path / "lora_adapter"), **kwargs)
+                shared = PeftModel.from_pretrained(
+                    backbone,
+                    str(path / "lora_adapter"),
+                    adapter_name=f"fold{fold}",
+                    is_trainable=False,
+                    autocast_adapter_dtype=True,
+                )
                 self.model = sc.LinearHeadScorer(shared, hidden_size=head["hidden_size"])
             else:
-                shared.load_adapter(str(path / "lora_adapter"), **kwargs)
+                sc.load_fp32_adapter(shared, path / "lora_adapter", f"fold{fold}", is_trainable=False)
             classifier = torch.nn.Linear(head["hidden_size"], len(EMOTIONS), dtype=torch.float32)
             require(all(t.dtype == torch.float32 for t in head["state_dict"].values()), "Expected FP32 head")
             classifier.load_state_dict(head["state_dict"], strict=True)
@@ -417,7 +422,7 @@ def _save_checkpoint(args, model, optimizer, tokenizer, index, history, parent, 
             sc.disable_backbone_training_hooks(model)
             probe = tokenizer("Write a scene memory in English.", return_tensors="pt").input_ids.to(model.device)
             expected = _validation_logits(model, probe)
-            model.load_adapter(path, adapter_name="reload_check", is_trainable=False)
+            sc.load_fp32_adapter(model, path, "reload_check", is_trainable=False)
             model.set_adapter("reload_check")
             try:
                 diff = (_validation_logits(model, probe).float() - expected.float()).abs().max().item()
