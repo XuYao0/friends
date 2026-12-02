@@ -115,16 +115,20 @@ def _validation_logits(model, probe):
         return model(input_ids=probe, use_cache=False).logits.detach().cpu()
 
 
-def copy_readonly_reference(source, destination):
+def lock_readonly_tree(destination):
+    for path in sorted(destination.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        path.chmod(0o444 if path.is_file() else 0o555)
+    destination.chmod(0o555)
+
+
+def copy_readonly_reference(source, destination, *, lock=True):
     shutil.copytree(source, destination)
     for path in destination.rglob("*"):
         if path.is_file():
             require(file_hash(path) == file_hash(source / path.relative_to(destination)),
                     f"Writer reference checksum mismatch: {path.name}")
-            path.chmod(0o444)
-        else:
-            path.chmod(0o555)
-    destination.chmod(0o555)
+    if lock:
+        lock_readonly_tree(destination)
 
 
 def train_fold(args, rows, fold, source_sha, vault_sha):
@@ -252,7 +256,7 @@ def train_fold(args, rows, fold, source_sha, vault_sha):
         write_json(stage / "sft_meta.json", meta)
         ref_stage = Path(temp) / ref.name
         if save_ref:
-            copy_readonly_reference(stage, ref_stage)
+            copy_readonly_reference(stage, ref_stage, lock=False)
         if args.zip_checkpoints:
             zipped = shutil.make_archive(str(Path(temp) / name), "zip", temp, name)
         with _directory_lock(out, exclusive=True):
@@ -260,6 +264,7 @@ def train_fold(args, rows, fold, source_sha, vault_sha):
             stage.rename(out / name)
             if save_ref:
                 ref_stage.rename(ref)
+                lock_readonly_tree(ref)
             if args.zip_checkpoints:
                 Path(zipped).replace(out / (name + ".zip"))
     return meta
