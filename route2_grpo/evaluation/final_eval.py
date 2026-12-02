@@ -264,9 +264,9 @@ def run_arm_inference(rows, store: MemoryStore, *, arm_name: str, arm_mode: Lite
                 for pred in preds:
                     pred.update(arm_name=arm_name, arm_mode=arm_mode, eval_input_sha256=input_digest)
                     if isinstance(run_signature, Mapping) and "reader" in run_signature:
-                        pred["reader_sha256"] = digest([run_signature["model"], run_signature["reader"]])
+                        pred["reader_sha256"] = digest([run_signature.get("tokenizer"), run_signature["reader"]])
                         if scorer_fn is not None:
-                            pred["scorer_sha256"] = digest([run_signature["model"], run_signature["scorer"]])
+                            pred["scorer_sha256"] = digest(run_signature["scorer"])
                 write_jsonl_atomic(shard, preds)
             predictions.extend(preds)
         write_jsonl_atomic(root / f"preds_{arm_name}.jsonl", predictions)

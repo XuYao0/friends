@@ -374,8 +374,7 @@ def main(argv=None):
         vault = StandaloneGoldVault.load(args.vault)
         store = load_composite_store_snapshot(args.memory_snapshot)
         cohort = digest(dict(mem_data=file_hash(args.mem_data), snapshot=file_hash(args.memory_snapshot),
-                             protocol=protocol, model=args.model_name_or_path, batch_size=args.batch_size,
-                             max_len=args.max_seq_len, attention=args.attn_implementation,
+                             protocol=protocol, max_len=args.max_seq_len, attention=args.attn_implementation,
                              implementation=file_hash(Path(__file__))))
         by_fold = defaultdict(list)
         seen = set()

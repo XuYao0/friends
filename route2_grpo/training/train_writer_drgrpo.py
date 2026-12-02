@@ -382,7 +382,8 @@ def _identity(args):
         inputs[f"fold{fold}"] = digest([file_hash(checkpoint / name) for name in
             ("classifier_head.pt", "lora_adapter/adapter_config.json", "lora_adapter/adapter_model.safetensors")])
     settings = {k: v for k, v in vars(args).items() if not isinstance(v, Path) and
-                k not in {"resume", "zip_checkpoints"}}
+                k not in {"resume", "zip_checkpoints", "model_name_or_path", "scorer_device",
+                          "offload_to_cpu", "batch_size", "scorer_batch_size"}}
     return parent, digest(dict(inputs=inputs, settings=settings, parent=parent,
                                implementation=file_hash(Path(__file__))))
 

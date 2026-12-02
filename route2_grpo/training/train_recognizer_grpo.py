@@ -444,11 +444,14 @@ def _train_fold(args, fold, rows, store, inputs, workdir):
     require(parent == ref_meta and parent.get("stage") != "grpo", "Expected matching initial policy and frozen SFT")
     settings = {k: v for k, v in vars(args).items() if k not in
                 ("resume", "out_dir", "fold", "zip_checkpoints", "sft_checkpoint_dir", "sft_checkpoint",
-                 "sft_ref_dir", "eval_data", "memory_snapshot", "vault", "dialog_oof_only", "eval_batch_size")}
+                 "sft_ref_dir", "eval_data", "memory_snapshot", "vault", "dialog_oof_only", "eval_batch_size",
+                 "model_name_or_path")}
     run = dict(fold=fold, inputs=inputs, sft_meta_sha256=file_hash(policy / "sft_meta.json"),
-               policy_source=str(policy), reference_source=str(reference), settings=settings,
+               policy_source=str(policy), reference_source=str(reference),
+               model_name_or_path=args.model_name_or_path, settings=settings,
                implementation_sha256=file_hash(Path(__file__)))
-    signature = digest(run)
+    signature = digest({k: v for k, v in run.items()
+                        if k not in ("policy_source", "reference_source", "model_name_or_path")})
     if output.exists():
         require(args.resume, f"Checkpoint already exists: {output}")
         final = read_json(output / "grpo_meta.json")

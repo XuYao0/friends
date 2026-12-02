@@ -328,8 +328,11 @@ def main(argv=None):
             records, fold_settings[fold] = read_completed_fold(out, fold, rows, hashes, checkpoint_sha)
             predictions.extend(records)
             continue
-        fold_settings[fold] = {**settings, "checkpoint_meta_sha256": checkpoint_sha}
-        signature = digest([fold_settings[fold], [r["sample_id"] for r in rows if r["fold"] == fold]])
+        fold_settings[fold] = {**settings, "checkpoint_meta_sha256": checkpoint_sha,
+                               "tokenizer_sha256": read_json(checkpoint / "sft_meta.json").get("tokenizer_sha256")}
+        # Exclude machine-local model path string from resume signature; model identity is pinned by tokenizer_sha256 + checkpoint_meta_sha256.
+        sig_cfg = {k: v for k, v in fold_settings[fold].items() if k != "model"}
+        signature = digest([sig_cfg, [r["sample_id"] for r in rows if r["fold"] == fold]])
         def factory():
             require(HAS_TORCH, "CUDA PyTorch required for generation")
             return make_generator(args.model_name_or_path, checkpoint, args.max_seq_len, args.max_new_tokens)
@@ -344,7 +347,7 @@ def main(argv=None):
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
     if len(folds) == 3:
-        common = {digest({k: v for k, v in cfg.items() if k not in ("checkpoint_meta_sha256", "batch_size")})
+        common = {digest({k: v for k, v in cfg.items() if k not in ("checkpoint_meta_sha256", "batch_size", "model")})
                   for cfg in fold_settings.values()}
         require(len(common) == 1, "Different inference protocols across OOF folds")
         report = publish_oof(rows, predictions, out, provenance={"folds": fold_settings})
