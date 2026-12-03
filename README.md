@@ -6,6 +6,8 @@
 
 Qwen2.5-7B 七分类头的训练命令和数据说明见[最近三个场景与人物卡的 fold 0 消融](docs/recent_scene_fold0.md)。
 
+用 Astra 检索词训练的原版 Fold 0 分类头去掉全部记忆后，可从学校服务器的 `friends` 目录运行 `python -m route2_grpo.evaluation.astra_fold0_no_memory --bundle-dir "$BASE/bundle" --model-dir "$BASE/models/Qwen2.5-7B-Instruct"`。结果保存在持久盘的 `experiment/030_Astra检索词分类头_fold0_去除全部记忆/runs/fold0/`。
+
 ## 先跑一个不花 API 费用的例子
 
 需要 Node.js **22.13 或更新版本**。依赖由 `package-lock.json` 固定，使用 npm：
