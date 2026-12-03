@@ -4,6 +4,8 @@
 
 默认任务是 MELD 七类情绪识别：`neutral / joy / sadness / anger / surprise / fear / disgust`。代码面向长期历史实验，不把某一种记忆结构预设为最终方法。
 
+Qwen2.5-7B 七分类头的训练命令和数据说明见[最近三个场景与人物卡的 fold 0 消融](docs/recent_scene_fold0.md)。
+
 ## 先跑一个不花 API 费用的例子
 
 需要 Node.js **22.13 或更新版本**。依赖由 `package-lock.json` 固定，使用 npm：
