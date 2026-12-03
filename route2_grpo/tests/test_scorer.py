@@ -140,6 +140,37 @@ class ScorerPurePythonTests(unittest.TestCase):
             positions.append(prompt.index(snippet))
         self.assertEqual(positions, sorted(positions))
 
+    def test_memory_first_layout_places_memory_before_target_and_protects_truncation(self) -> None:
+        dialogue = [{"speaker": "Nadia", "text": "Did you actually tell him about the job?"}]
+        target = {"speaker": "Nadia", "text": "Unbelievable. Really, just unbelievable."}
+        tool_out = "Current position: S03E15\n\n[BM25 #1 | 1 episode earlier]\n# S03E14_sc02\n" + ("memory " * 400)
+
+        legacy_dialog = sc.render_scorer_input(dialogue, target, view="dialog_only", prompt_layout="legacy")
+        mf_dialog = sc.render_scorer_input(dialogue, target, view="dialog_only", prompt_layout="memory_first")
+        mf_empty = sc.render_scorer_input(dialogue, target, tool_output=None, view="with_memory", prompt_layout="memory_first")
+        self.assertEqual(legacy_dialog.text, mf_dialog.text)
+        self.assertEqual(legacy_dialog.text, mf_empty.text)
+        self.assertEqual(mf_dialog.template_version, sc.SCORER_TEMPLATE_VERSION_MEMFIRST)
+
+        mf_full = sc.render_scorer_input(dialogue, target, tool_output=tool_out, view="with_memory", prompt_layout="memory_first")
+        self.assertIn(tool_out, mf_full.text)  # raw Markdown, not JSON-escaped
+        self.assertLess(mf_full.text.index("[BM25 #1"), mf_full.text.index('"local_dialogue"'))
+        self.assertLess(mf_full.text.index('"local_dialogue"'), mf_full.text.index('"target"'))
+        dialog_suffix = json.dumps({"local_dialogue": dialogue, "target": target}, ensure_ascii=False)
+        self.assertTrue(mf_full.text.endswith(dialog_suffix + "<|im_end|>\n<|im_start|>assistant\n"))
+
+        # Truncation must keep protected local_dialogue + target intact while trimming only tool_output.
+        counter = lambda s: len(s.split())
+        base_len = counter(mf_dialog.text)
+        mf_trunc = sc.render_scorer_input(
+            dialogue, target, tool_output=tool_out, view="with_memory",
+            token_counter=counter, max_seq_len=base_len + 40, prompt_layout="memory_first",
+        )
+        self.assertTrue(mf_trunc.truncated)
+        self.assertLessEqual(mf_trunc.token_len, base_len + 40)
+        self.assertTrue(mf_trunc.text.endswith(dialog_suffix + "<|im_end|>\n<|im_start|>assistant\n"))
+        self.assertIn(sc.MEMORY_TRUNCATION_MARKER.strip(), mf_trunc.text)
+
     def test_dialog_only_and_with_memory_wrapper_strictly_aligned(self) -> None:
         dialogue = [
             {"speaker": "Nadia", "text": "Did you actually tell him about the job?"},

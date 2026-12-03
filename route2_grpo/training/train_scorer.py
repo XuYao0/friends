@@ -41,9 +41,11 @@ from route2_grpo.models.scorer import (
     HAS_TORCH,
     NUM_CLASSES,
     SCORER_TEMPLATE_VERSION,
+    SCORER_TEMPLATE_VERSIONS,
     LinearHeadScorer,
     MemoryViewKind,
     ScorerLoRAConfig,
+    ScorerPromptLayout,
     build_lora_scorer,
     disable_backbone_training_hooks,
     load_lora_scorer,
@@ -866,6 +868,7 @@ def build_oof_summary(
     protocol_sha256: str | None = None,
     bootstrap_iters: int = 10000,
     bootstrap_seed: int = 42,
+    prompt_layout: ScorerPromptLayout = "legacy",
 ) -> dict[str, Any]:
     """Build complete OOF evaluation report (overall, per-fold, slices, confusion matrix, bootstrap)."""
     overall = compute_classification_and_nll_metrics(rows)
@@ -905,7 +908,8 @@ def build_oof_summary(
 
     return {
         "mode": mode,
-        "template_version": SCORER_TEMPLATE_VERSION,
+        "template_version": SCORER_TEMPLATE_VERSIONS[prompt_layout],
+        "prompt_layout": prompt_layout,
         "protocol_sha256": protocol_sha256,
         "merged_oof_file": merged_file,
         "merged_oof_sha256": merged_sha256,
@@ -930,6 +934,7 @@ def merge_oof_predictions(
     bootstrap_iters: int = 10000,
     bootstrap_seed: int = 42,
     protocol_sha256: str | None = None,
+    prompt_layout: ScorerPromptLayout = "legacy",
 ) -> dict[str, Any]:
     """Merge per-fold OOF JSONL files, assert full zero-duplicate coverage, and write summary."""
     require(len(oof_paths) == 3, f"Expected 3 fold OOF files, got {len(oof_paths)}")
@@ -1013,6 +1018,7 @@ def merge_oof_predictions(
             protocol_sha256=resolved_protocol,
             bootstrap_iters=bootstrap_iters,
             bootstrap_seed=bootstrap_seed,
+            prompt_layout=prompt_layout,
         )
         _atomic_write(summary_path, json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     return summary
@@ -1133,6 +1139,7 @@ def _tokenize_items(
     max_seq_len: int,
     view_mix: MemoryViewMixConfig | None = None,
     rng: random.Random | None = None,
+    prompt_layout: ScorerPromptLayout = "legacy",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     tokenized: list[dict[str, Any]] = []
     truncated_count = 0
@@ -1161,6 +1168,7 @@ def _tokenize_items(
             view=view,
             tokenizer=tokenizer,
             max_seq_len=max_seq_len,
+            prompt_layout=prompt_layout,
         )
         input_ids = tokenizer.encode(rendered.text, add_special_tokens=False)
         require(0 < len(input_ids) <= max_seq_len, f"Tokenized length out of bounds: {len(input_ids)}")
@@ -1220,6 +1228,7 @@ def train_and_eval_fold(
     seed: int = 42,
     log_steps: int = 20,
     view_mix: MemoryViewMixConfig = MemoryViewMixConfig(),
+    prompt_layout: ScorerPromptLayout = "legacy",
     trust_remote_code: bool = False,
 ) -> dict[str, Any]:
     """Train one fold (or full dataset), save checkpoint, and run deterministic OOF inference."""
@@ -1284,13 +1293,14 @@ def train_and_eval_fold(
             max_seq_len=max_seq_len,
             view_mix=None,
             rng=None,
+            prompt_layout=prompt_layout,
         )
 
     # Pre-tokenize epoch 0 (reused across epochs in dialog_only; resampled per epoch in memory mode).
     cached_dialog_train: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
     if mode == "dialog_only":
         cached_dialog_train = _tokenize_items(
-            train_items, tokenizer=tokenizer, mode=mode, max_seq_len=max_seq_len
+            train_items, tokenizer=tokenizer, mode=mode, max_seq_len=max_seq_len, prompt_layout=prompt_layout
         )
         require(
             cached_dialog_train[1]["truncated_count"] == 0,
@@ -1333,6 +1343,7 @@ def train_and_eval_fold(
                 max_seq_len=max_seq_len,
                 view_mix=view_mix,
                 rng=view_rng,
+                prompt_layout=prompt_layout,
             )
         train_token_stats_by_epoch.append(epoch_stats)
 
@@ -1417,6 +1428,7 @@ def train_and_eval_fold(
         protocol_sha256=protocol_sha256,
         mode=mode,
         base_model_name_or_path=model_name_or_path,
+        prompt_layout=prompt_layout,
         extra_metadata={
             "lora_r": lora_config.r,
             "lora_alpha": lora_config.alpha,
@@ -1432,6 +1444,7 @@ def train_and_eval_fold(
             "effective_batch_size": effective_batch_size,
             "max_grad_norm": max_grad_norm,
             "max_seq_len": max_seq_len,
+            "prompt_layout": prompt_layout,
             "seed": seed,
             "resolved_attn_implementation": resolved_attn,
         },
@@ -1446,7 +1459,8 @@ def train_and_eval_fold(
         "mode": mode,
         "checkpoint_dir": str(ckpt_dir),
         "protocol_sha256": protocol_sha256,
-        "template_version": SCORER_TEMPLATE_VERSION,
+        "template_version": SCORER_TEMPLATE_VERSIONS[prompt_layout],
+        "prompt_layout": prompt_layout,
         "resolved_attn_implementation": resolved_attn,
         "train_samples": len(train_items),
         "eval_samples": len(eval_items),
@@ -1583,6 +1597,7 @@ def train_and_eval_fold(
             device=device,
             expected_protocol_sha256=protocol_sha256,
             expected_fold=fold,
+            expected_template_version=SCORER_TEMPLATE_VERSIONS[prompt_layout],
             trust_remote_code=trust_remote_code,
         )
         with torch.no_grad():
@@ -1618,6 +1633,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-path", type=Path, help="Self-contained scorer JSONL dataset")
     parser.add_argument("--out-dir", required=True, type=Path, help="Output directory")
     parser.add_argument("--mode", choices=("dialog_only", "memory"), default="dialog_only")
+    parser.add_argument(
+        "--prompt-layout",
+        choices=("legacy", "memory_first"),
+        default="legacy",
+        help="Prompt layout for with_memory inputs ('memory_first' places retrieved memory before local_dialogue/target)",
+    )
     parser.add_argument("--fold", choices=("0", "1", "2", "all", "full"), default="all")
     parser.add_argument(
         "--merge-oof",
@@ -1720,6 +1741,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             bootstrap_iters=args.bootstrap_iters,
             bootstrap_seed=args.bootstrap_seed,
             protocol_sha256=args.protocol_sha256,
+            prompt_layout=args.prompt_layout,
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
@@ -1786,6 +1808,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             seed=args.seed,
             log_steps=args.log_steps,
             view_mix=view_mix,
+            prompt_layout=args.prompt_layout,
             trust_remote_code=args.trust_remote_code,
         )
         reports.append(report)
@@ -1801,6 +1824,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             bootstrap_iters=args.bootstrap_iters,
             bootstrap_seed=args.bootstrap_seed,
             protocol_sha256=protocol_sha256,
+            prompt_layout=args.prompt_layout,
         )
         print(json.dumps({"folds": reports, "merged_summary": merged_summary}, ensure_ascii=False, indent=2))
     else:
