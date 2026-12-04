@@ -34,3 +34,14 @@ dist/
 .runs/
 .env
 .env.*
+
+# Trained model weights and checkpoint exports (download from the school server)
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.gguf
+pytorch_model*.bin
+adapter_model*.bin
+checkpoint*.zip
+checkpoint*.tar.gz
