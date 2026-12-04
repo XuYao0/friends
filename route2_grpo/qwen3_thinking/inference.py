@@ -9,6 +9,8 @@ from transformers import GenerationConfig
 from .performance import fastest, representatives
 from .protocol import decode, parse
 
+GREEDY_KWARGS = {"do_sample": False, "num_beams": 1, "use_model_defaults": False}
+
 
 class Decoder:
     def __init__(self, model, tok, max_new_tokens):
@@ -31,7 +33,7 @@ class Decoder:
         width = batch.input_ids.shape[1]
         if width + limit > self.model.config.max_position_embeddings:
             raise ValueError("Prompt and reply budget exceed the model context")
-        output = self.model.generate(**batch, generation_config=self.config, max_new_tokens=limit)
+        output = self.model.generate(**batch, generation_config=self.config, max_new_tokens=limit, **GREEDY_KWARGS)
         return output[:, width:].tolist()
 
     def record(self, sid, generated):
