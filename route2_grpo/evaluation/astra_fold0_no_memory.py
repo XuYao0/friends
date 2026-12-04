@@ -26,9 +26,9 @@ CHECKPOINT_HASHES = {
 }
 
 
-def load_fold(data, original):
+def load_fold(data, original, *, original_sha=OOF_SHA):
     require(file_hash(data) == DATA_SHA, f"Expected frozen Astra-query dataset: {data}")
-    require(file_hash(original) == OOF_SHA, f"Expected original Astra legacy predictions: {original}")
+    require(file_hash(original) == original_sha, f"Expected frozen Astra predictions: {original}")
     baseline = {r["sample_id"]: r for r in iter_jsonl(original)}
     rows = [r for r in iter_jsonl(data) if r["fold"] == 0]
     require(len(rows) == len(baseline) == 3224, "Incomplete Fold 0")
@@ -41,15 +41,15 @@ def load_fold(data, original):
 
 
 @contextmanager
-def frozen_checkpoint(source):
+def frozen_checkpoint(source, hashes=CHECKPOINT_HASHES):
     with TemporaryDirectory() as tmp:
         checkpoint = source / "checkpoint_fold0"
         if not checkpoint.is_dir():
             with ZipFile(source / "checkpoint_fold0.zip") as archive:
-                for name in CHECKPOINT_HASHES:
+                for name in hashes:
                     archive.extract(f"checkpoint_fold0/{name}", tmp)
             checkpoint = Path(tmp) / "checkpoint_fold0"
-        for name, expected in CHECKPOINT_HASHES.items():
+        for name, expected in hashes.items():
             require(file_hash(checkpoint / name) == expected, f"Wrong Astra classifier: {name}")
         yield checkpoint
 
