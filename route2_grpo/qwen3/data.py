@@ -7,7 +7,18 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from memory_engine.prompts import EMOTION_CRITERIA, EMOTIONS
+EMOTIONS = ("neutral", "joy", "sadness", "anger", "surprise", "fear", "disgust")
+
+# Exact 7-class definitions shared with experiments 001–005 / 019–021 (MELD protocol).
+EMOTION_CRITERIA = {
+    "neutral": "No clearly expressed non-neutral emotion.",
+    "joy": "Happiness, amusement, or excitement.",
+    "sadness": "Sadness, disappointment, or grief.",
+    "anger": "Anger, irritation, or frustration.",
+    "surprise": "A clear reaction of surprise or astonishment.",
+    "fear": "Fear, worry, or apprehension.",
+    "disgust": "Strong dislike, revulsion, or contempt.",
+}
 
 SELECTOR = {
     "S01E06",
