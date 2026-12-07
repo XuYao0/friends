@@ -24,14 +24,15 @@ def _stage1_step_number(tag: str) -> int:
 
 
 def _selector_snapshot(metrics: dict) -> dict:
-    by = metrics.get("by_label", {})
+    by = metrics.get("per_class", metrics.get("by_label", {}))
+    neu = by.get("neutral", {})
     return dict(
         accuracy=metrics["accuracy"],
         weighted_f1=metrics["weighted_f1"],
         macro_f1=metrics["macro_f1"],
         format_valid_rate=metrics["format_valid_rate"],
-        neutral_pred=by.get("neutral", {}).get("predicted"),
-        neutral_recall=by.get("neutral", {}).get("recall"),
+        neutral_pred=neu.get("pred_count", neu.get("predicted")),
+        neutral_recall=neu.get("recall"),
         fear_recall=by.get("fear", {}).get("recall"),
         disgust_recall=by.get("disgust", {}).get("recall"),
         sadness_recall=by.get("sadness", {}).get("recall"),
