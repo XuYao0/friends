@@ -90,7 +90,7 @@ def supervise_actions(model, tok, examples, out, *, epochs, micro, budget, effec
 
 
 def supervise_reader(reader, train, targets, queries, index, out, *, epochs, micro, budget, effective=16):
-    """059 supplies only the action. Resolve its hits in the actual SFT Writer bank."""
+    """Fit one Reader on its assigned questions and their actual SFT Writer memory hits."""
     update = Updates(reader.model, out, 1e-4, reader.head)
     cards = {r["id"]: index.search(r, queries[r["id"]]) for r in train}
     with (out / "retrieval.jsonl").open("w", encoding="utf-8") as stream:

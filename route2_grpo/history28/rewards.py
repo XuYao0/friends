@@ -82,6 +82,12 @@ class _Reward:
         self.audit_path.write_text("", encoding="utf-8")
         self.calls = 0
 
+    def _question(self, uid):
+        record = {"id": uid}
+        if hasattr(self.reader, "fold_by_id"):
+            record["reader_fold"] = self.reader.fold_by_id[uid]
+        return record
+
     def _record(self, groups):
         self.calls += 1
         with self.audit_path.open("a", encoding="utf-8") as log:
@@ -101,7 +107,7 @@ class RetrievalReward(_Reward):
             if uid not in self.targets or not queries:
                 raise ValueError(f"Expected a training question and nonempty action group: {uid}")
             candidates = [batch.add(row, self.index.search(row, query)) for query in queries]
-            groups.append(dict(id=uid, queries=queries, candidates=candidates))
+            groups.append(dict(self._question(uid), queries=queries, candidates=candidates))
         batch.score(self.reader, self.targets, self.local_targets, self.contrast_lambda)
         for group in groups:
             group["rewards"] = [c["reward"] for c in group["candidates"]]
@@ -147,7 +153,7 @@ class WriterReward(_Reward):
                 for text in dict.fromkeys(["SKIP", *summaries]):
                     hits = self.index.search(row, query, replace=(sid, text))
                     views[text] = batch.add(row, hits)
-                questions.append(dict(id=row["id"], query=query, skip=views["SKIP"],
+                questions.append(dict(self._question(row["id"]), query=query, skip=views["SKIP"],
                                       candidates=[views[text] for text in summaries]))
             groups.append(dict(scene_id=sid, summaries=summaries, questions=questions))
         batch.score(self.reader, self.targets, self.local_targets, self.contrast_lambda)

@@ -1,4 +1,4 @@
-"""Friends 058. Train three independent adapters, then reuse one frozen Reader."""
+"""Friends 058. Train memory policies with out-of-fold Reader rewards."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,8 @@ import math
 from pathlib import Path
 import time
 
-from .preflight import encode_teachers, load, rows, save, sha, training_data, verify_inputs
+from .preflight import (encode_teachers, load, load_reader_aux, reward_folds, save, sha,
+                        training_data, verify_inputs)
 
 STAGES = ("writer_sft", "retriever_sft", "reader_sft", "retriever_grpo", "writer_grpo")
 DEFAULT_BATCH = dict(micro=2, generate_batch=8, train_tokens=8192, generate_tokens=16384)
@@ -17,7 +18,8 @@ DEFAULT_BATCH = dict(micro=2, generate_batch=8, train_tokens=8192, generate_toke
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("check", "bench", "train", "evaluate", "report", "compare", "all"))
+    p.add_argument("action", choices=("check", "bench", "train", "report", "compare", "all"),
+                   help="all trains the five stages; report and compare read archived formal predictions")
     p.add_argument("--experiment", type=Path, required=True)
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
@@ -52,7 +54,7 @@ def reward_config(root, strength):
 
 def fingerprints(folder):
     return {str(p.relative_to(folder)): sha(p) for p in sorted(folder.rglob("*"))
-            if p.is_file() and p.name != "complete.json"}
+            if p.is_file() and p != folder / "complete.json"}
 
 
 def release():
@@ -79,9 +81,11 @@ class Pipeline:
         from transformers import AutoTokenizer, set_seed
 
         self.args, self.teachers = args, teachers
-        self.data, self.root = args.experiment / "data", args.out / "formal"
+        self.data, self.root = args.experiment / "data", args.out / "reward-training"
         self.out = reward_dir(self.root, args.contrast_lambda)
         self.labels, self.scenes, self.train, self.targets, self.local_targets = training_data(self.data)
+        self.reader_aux, self.aux_targets = load_reader_aux(self.data, self.labels, self.train)
+        self.fold_by_id = reward_folds(self.train)
         self.ngpu = args.gpus or min(torch.cuda.device_count(), 2)
         if not self.ngpu or self.ngpu > torch.cuda.device_count():
             raise RuntimeError("Expected one or two visible CUDA devices")
@@ -110,9 +114,11 @@ class Pipeline:
             seed=42, limits=self.limits, epochs=args.epochs, steps=args.steps,
             adapters=dict(rank=16, alpha=32, dropout=0), audit=audit,
             writer_pair_source="059 training actions", thinking=False,
+            reader_held_out_fold=self.fold_by_id,
+            reader_auxiliary="original 339 with greedy SFT Retriever queries",
         )
         self.config = DEFAULT_BATCH.copy()
-        probe = args.out / "benchmark.json"
+        probe = args.out / "reward-training-benchmark.json"
         if args.action != "bench" and probe.is_file():
             measured = load(probe)
             if measured["inputs"] != self.inputs or measured["gpu"] != torch.cuda.get_device_name(0):
@@ -153,14 +159,19 @@ class Pipeline:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         return model.train()
 
-    def reader(self, frozen=False, device="cuda:0"):
+    def reader(self, source=None, device="cuda:0"):
         from .reader import Reader
 
-        source = self.stage_dir("reader_sft") / "adapter" if frozen else None
-        model = self.make(source, train=not frozen, device=device)
+        model = self.make(source, train=source is None, device=device)
         reader = Reader(model, self.tok, self.labels, batch=self.batch, token_budget=self.budget,
-                        head_path=source / "head.safetensors" if frozen else None)
-        return reader.freeze() if frozen else reader
+                        head_path=source / "head.safetensors" if source is not None else None)
+        return reader.freeze() if source is not None else reader
+
+    def scoring_reader(self):
+        from .fold_scorer import FoldScorer
+
+        checkpoints = {fold: self.stage_dir("reader_sft") / fold / "adapter" for fold in "ABC"}
+        return FoldScorer(self.reader(checkpoints["A"], self.scorer), checkpoints, self.fold_by_id)
 
     def materialize(self, stage, split, source):
         """Generate deterministic actions once. Each finished chunk survives a disconnect."""
@@ -232,7 +243,7 @@ class Pipeline:
         from transformers import set_seed
         from .retrieval import Index, future_groups, parse_query
         from .rewards import RetrievalReward, WriterReward
-        from .training import supervise_actions, supervise_reader, train_policy
+        from .training import supervise_actions, train_policy
 
         role = stage.split("_")[0]
         training = dict(micro=self.config["micro"], budget=self.config["train_tokens"])
@@ -245,9 +256,7 @@ class Pipeline:
         if stage in ("reader_sft", "writer_grpo"):
             teacher_queries = {uid: parse_query(r["final"]) for uid, r in self.teachers["retriever"].items()}
         if stage == "reader_sft":
-            set_seed(42)
-            supervise_reader(self.reader(), self.train, self.targets, teacher_queries, index, dest,
-                             epochs=self.args.epochs, **training)
+            self.train_readers(index, teacher_queries, dest)
             return
         audit = dest / "credit.jsonl"
         scoring = dict(local_targets=self.local_targets, contrast_lambda=self.args.contrast_lambda)
@@ -261,12 +270,12 @@ class Pipeline:
             records = self.materialize("retriever_grpo", "train", self.train)
             queries = {uid: r["query"] for uid, r in records.items()}
             items = [s for s in self.scenes if s["id"] in pairs]
-            reward = WriterReward(self.reader(True, self.scorer), index, self.targets, audit,
+            reward = WriterReward(self.scoring_reader(), index, self.targets, audit,
                                   pairs=pairs, queries=queries,
                                   train_episodes={r["episode"] for r in self.train}, **scoring)
         else:
             items = self.train
-            reward = RetrievalReward(self.reader(True, self.scorer), index, self.targets, audit, **scoring)
+            reward = RetrievalReward(self.scoring_reader(), index, self.targets, audit, **scoring)
         source = self.stage_dir(f"{role}_sft") / "adapter"
         actor = self.make(source)
         ref = self.make(source, train=False, device=self.scorer)
@@ -274,7 +283,41 @@ class Pipeline:
         train_policy(role, actor, ref, self.tok, items, reward, dest, limit=self.limits[role],
                      batch=self.batch, generate_budget=self.budget, steps=self.args.steps, **training)
 
-    def stages(self, *, train):
+    def train_readers(self, index, teacher_queries, dest):
+        from transformers import set_seed
+        from .training import supervise_reader
+
+        # 059 covers only policy questions. The 339 auxiliary rows get actual
+        # memory from the cold-start Retriever without exposing their labels.
+        auxiliary = self.materialize("retriever_sft", "reader_aux", self.reader_aux)
+        queries = teacher_queries | {uid: row["query"] for uid, row in auxiliary.items()}
+        targets = self.targets | self.aux_targets
+        cache_hashes = {name: sha(self.cache_dir(name) / "complete.json")
+                        for name in ("retriever_sft_reader_aux", "writer_sft_scenes")}
+        for fold in "ABC":
+            folder = dest / fold
+            folder.mkdir(exist_ok=True)
+            marker = folder / "complete.json"
+            fit = [r for r in self.train if self.fold_by_id[r["id"]] != fold] + self.reader_aux
+            split = dict(held_out_fold=fold, fit_ids=[r["id"] for r in fit],
+                         score_ids=[r["id"] for r in self.train if self.fold_by_id[r["id"]] == fold])
+            settings = dict(inputs=sha(self.root / "inputs.json"), caches=cache_hashes, split=split)
+            if marker.exists():
+                if load(marker) != dict(settings=settings, files=fingerprints(folder)):
+                    raise ValueError(f"Changed Reader {fold} inputs or checkpoint in {folder}")
+                continue
+            print(f"Reader {fold}: {len(fit)} fit questions, {len(split['score_ids'])} reward questions",
+                  flush=True)
+            set_seed(42)
+            fit_targets = {uid: targets[uid] for uid in split["fit_ids"]}
+            supervise_reader(self.reader(), fit, fit_targets, queries, index, folder,
+                             epochs=self.args.epochs, micro=self.config["micro"],
+                             budget=self.config["train_tokens"])
+            require_adapter(folder, reader=True)
+            save(marker, dict(settings=settings, files=fingerprints(folder)))
+            release()
+
+    def stages(self):
         chain = sha(self.root / "inputs.json")
         for stage in STAGES:
             if stage == "retriever_grpo":
@@ -286,6 +329,8 @@ class Pipeline:
             caches = []
             if stage in ("reader_sft", "retriever_grpo", "writer_grpo"):
                 caches.append("writer_sft_scenes")
+            if stage == "reader_sft":
+                caches.append("retriever_sft_reader_aux")
             if stage == "writer_grpo":
                 caches.append("retriever_grpo_train")
 
@@ -298,42 +343,30 @@ class Pipeline:
                         or record["cache"] != dependencies()):
                     raise ValueError(f"Changed weights or records: {dest}. Restore original files.")
                 print(stage, "complete", flush=True)
-            elif not train:
-                raise ValueError(f"Training incomplete: {dest}")
             else:
                 dest.mkdir(exist_ok=True)
                 print("Starting", stage, flush=True)
                 self.run_stage(stage, dest)
                 release()
-                expected = ["adapter_model.safetensors", "adapter_config.json"]
                 if stage == "reader_sft":
-                    expected.append("head.safetensors")
-                for name in expected:
-                    if not (dest / "adapter" / name).stat().st_size:
-                        raise ValueError(f"Empty {name}")
+                    for fold in "ABC":
+                        require_adapter(dest / fold, reader=True)
+                else:
+                    require_adapter(dest)
                 save(marker, dict(parent=chain, files=fingerprints(dest), cache=dependencies()))
             chain = sha(marker)
             if stage == self.args.through:
                 return
 
-    def predict(self):
-        from .evaluation import evaluate
 
-        test = rows(self.data / "test.jsonl")
-        if (len(test) != 339 or len({r["episode"] for r in test}) != 45
-                or {r["episode"] for r in test} & {r["episode"] for r in self.train}):
-            raise ValueError("Unexpected test split")
-        banks, stats, queries = {}, {}, {}
-        for version in ("sft", "grpo"):
-            banks[version], stats[version] = self.bank(version)
-            queries[version] = self.materialize(f"retriever_{version}", "test", test)
-        caches = ("writer_sft_scenes", "writer_grpo_scenes", "retriever_sft_test", "retriever_grpo_test")
-        bind(self.out / "predictions" / "source.json",
-             dict(stages=sha(self.out / STAGES[-1] / "complete.json"),
-                  cache={name: sha(self.cache_dir(name) / "complete.json") for name in caches}))
-        save(self.out / "writer_tokens.json", stats)
-        evaluate(out=self.out, test=test, scenes=self.scenes, reader=self.reader(True),
-                 banks=banks, queries=queries, batch=self.batch)
+def require_adapter(folder, *, reader=False):
+    names = ["adapter_model.safetensors", "adapter_config.json"]
+    if reader:
+        names.append("head.safetensors")
+    for name in names:
+        path = folder / "adapter" / name
+        if not path.stat().st_size:
+            raise ValueError(f"Empty checkpoint file: {path}")
 
 
 def prediction_dir(root, strength):
@@ -361,18 +394,19 @@ def main():
     if args.action not in ("report", "compare"):
         files, teachers = verify_inputs(data)
         if args.action == "check":
-            training_data(data)
+            labels, _, train, _, _ = training_data(data)
+            load_reader_aux(data, labels, train)
+            reward_folds(train)
             print("HISTORY28_DATA_OK")
             return
         pipe = Pipeline(args, files, teachers)
         if args.action == "bench":
             from .benchmark import benchmark_batches
-            save(args.out / "benchmark.json", dict(inputs=pipe.inputs, **benchmark_batches(pipe)))
+            save(args.out / "reward-training-benchmark.json",
+                 dict(inputs=pipe.inputs, **benchmark_batches(pipe)))
             return
-        pipe.stages(train=args.action in ("train", "all"))
-        if args.action in ("evaluate", "all"):
-            pipe.predict()
-    if args.action in ("report", "all", "compare"):
+        pipe.stages()
+    if args.action in ("report", "compare"):
         from .evaluation import compare_rewards, report
         root = args.out / "formal"
         if sha(data / "manifest.json") != load(root / "inputs.json")["data"]["manifest.json"]:

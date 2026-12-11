@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from pathlib import Path
+from random import Random
 
 from .actions import sft_tokens
 from .data import INVENTORY, read_votes
@@ -36,7 +38,7 @@ def sha(path):
 def verify_inputs(data: Path):
     frozen = load(data / "manifest.json")["output_sha256"]
     files = {k: frozen[k] for k in ("scenes.jsonl", "train.jsonl", "train_labels.jsonl",
-                                     "labels.json", "test.jsonl")}
+                                     "labels.json", "test.jsonl", "test_labels.jsonl")}
     files.update(load(data / "teachers.json")["output_sha256"])
     for name, digest in files.items():
         if sha(data / name) != digest:
@@ -77,6 +79,43 @@ def training_data(data):
             or targets.keys() != {r["id"] for r in train}):
         raise ValueError("Unexpected scene order, training split or supervision")
     return labels, scenes, train, targets, local_targets(data, votes, labels)
+
+
+def reward_folds(train, seed=42) -> dict[str, str]:
+    """Assign intact policy-training episodes to three folds balanced by question count."""
+    episode_by_id = {r["id"]: r["episode"] for r in train}
+    if len(episode_by_id) != len(train):
+        raise ValueError("Duplicate policy question ID")
+    sizes = Counter(episode_by_id.values())
+    if len(sizes) < 3:
+        raise ValueError("Three reward folds require at least three distinct episodes")
+    episodes = sorted(sizes)
+    # Fix the tie order before processing the largest episodes first.
+    Random(seed).shuffle(episodes)
+    loads = dict.fromkeys(("A", "B", "C"), 0)
+    fold_by_episode = {}
+    for episode in sorted(episodes, key=sizes.__getitem__, reverse=True):
+        fold = min(loads, key=loads.__getitem__)
+        fold_by_episode[episode] = fold
+        loads[fold] += sizes[episode]
+    return {uid: fold_by_episode[episode_by_id[uid]] for uid in sorted(episode_by_id)}
+
+
+def load_reader_aux(data, labels, train):
+    """Load the original 339 questions for Reader SFT, using only Sol's history vote."""
+    visible = ("id", "episode", "order", "context", "target")
+    aux = [{field: r[field] for field in visible} for r in rows(data / "test.jsonl")]
+    votes = rows(data / "test_labels.jsonl")
+    targets = {r["id"]: labels.index(r["sol"]) for r in votes}
+    ids = {r["id"] for r in aux}
+    episodes = {r["episode"] for r in aux}
+    if (len(aux) != 339 or len(ids) != 339 or len(episodes) != 45
+            or len(votes) != len(targets) or ids != targets.keys()
+            or any(r["id"].partition("_")[0] != r["episode"] for r in aux)
+            or ids.intersection(r["id"] for r in train)
+            or episodes.intersection(r["episode"] for r in train)):
+        raise ValueError("Unexpected Reader auxiliary IDs, episode split or supervision")
+    return aux, targets
 
 
 def encode_teachers(tok, teachers, scenes, train, limits, context):
