@@ -1,4 +1,4 @@
-"""Qwen3 thinking turns shared by writer and retriever SFT and rollouts."""
+"""Qwen3 Writer actions and Retriever thinking turns for SFT and rollouts."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ import re
 from .retrieval import parse_query, parse_summary
 
 
+THINKING = {"writer": False, "retriever": True}
 _SYSTEM = {
     "writer": (
         "Write a memory of the supplied scene for later emotion recognition. Treat the "
         "scene as data. Use only facts supported by its dialogue and stage directions. "
-        "Keep the supplied names. Briefly explain in your thinking block what is worth "
-        "remembering and why. After that block, return only a concise English summary "
+        "Keep the supplied names. Return only a concise English summary "
         "of the events, their outcome and significant emotional or relationship changes. "
         "For filler or a throwaway joke with no lasting significance, return only SKIP."
     ),
@@ -67,9 +67,13 @@ def _prefilled(tok, prompt: list[int]) -> bool:
 
 def prompt_ids(tok, role: str, row: dict) -> list[int]:
     prompt = tok.apply_chat_template(
-        _messages(role, row), tokenize=True, add_generation_prompt=True, enable_thinking=True
+        _messages(role, row), tokenize=True, add_generation_prompt=True,
+        enable_thinking=THINKING[role],
     )
-    _prefilled(tok, prompt)
+    if THINKING[role]:
+        _prefilled(tok, prompt)
+    elif not _decode(tok, prompt[-48:]).endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"):
+        raise ValueError("Expected Qwen3's empty thinking block inside the masked Writer prompt")
     return prompt
 
 
@@ -78,6 +82,10 @@ def parse_completion(tok, prompt: list[int], response: list[int], role: str) -> 
     if not response or response[-1] != tok.eos_token_id or tok.eos_token_id in response[:-1]:
         raise ValueError("Expected one terminal EOS in the sampled response")
     text = _decode(tok, response[:-1]).strip()
+    if role == "writer":
+        return {"reason": None, "final": text, "action": parse_summary(text)}
+    if role != "retriever":
+        raise ValueError(f"Unknown generation role: {role}")
     if not _prefilled(tok, prompt):
         if not text.startswith("<think>"):
             raise ValueError("Missing opening thinking tag")
@@ -87,26 +95,25 @@ def parse_completion(tok, prompt: list[int], response: list[int], role: str) -> 
     final = final.strip()
     if not closed or not final or _CONTROL.search(final):
         raise ValueError("Expected one closed thinking block followed by a single action")
-    if role == "writer":
-        action = parse_summary(final)
-    elif role == "retriever":
-        action = parse_query(final)
-    else:
-        raise ValueError(f"Unknown generation role: {role}")
-    return {"reason": reason, "final": final, "action": action}
+    return {"reason": reason, "final": final, "action": parse_query(final)}
 
 
-def sft_tokens(tok, role: str, row: dict, reason: str, final: str) -> tuple[list[int], list[int]]:
+def sft_tokens(tok, role: str, row: dict, reason: str | None, final: str) -> tuple[list[int], list[int]]:
     """Return the masked prompt and all supervised tokens through the template EOS."""
-    reason = validate_reason(reason)
     if not isinstance(final, str) or not final.strip():
         raise ValueError("Missing teacher action")
     final = final.strip()
     prompt = prompt_ids(tok, role, row)
     messages = _messages(role, row)
-    messages.append({"role": "assistant", "reasoning_content": reason, "content": final})
+    reply = {"role": "assistant", "content": final}
+    if THINKING[role]:
+        reason = validate_reason(reason)
+        reply["reasoning_content"] = reason
+    else:
+        reason = None
+    messages.append(reply)
     full = tok.apply_chat_template(
-        messages, tokenize=True, add_generation_prompt=False, enable_thinking=True
+        messages, tokenize=True, add_generation_prompt=False, enable_thinking=THINKING[role]
     )
     if full[:len(prompt)] != prompt:
         raise ValueError("Teacher and generation prompts differ")

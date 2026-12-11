@@ -1,4 +1,4 @@
-"""Export action-conditioned reason requests and join reason supplements for 058."""
+"""Load both action datasets and manage Retriever-only reason supplements."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .actions import validate_reason
+from .actions import THINKING, validate_reason
 from .retrieval import parse_query, parse_summary
 
 
@@ -82,7 +82,7 @@ def _sources(data, role):
             raise ValueError(f"{uid}: expected only dialogue and stage directions as text")
         try:
             (parse_summary if role == "writer" else parse_query)(row["final"])
-            if row["reason"] is not None:
+            if THINKING[role] and row["reason"] is not None:
                 validate_reason(row["reason"])
         except ValueError as exc:
             raise ValueError(f"{uid}: invalid {role} teacher: {exc}") from exc
@@ -90,7 +90,9 @@ def _sources(data, role):
 
 
 def _question(role, qid, teacher, visible):
-    action = "WRITE" if role == "writer" else "SEARCH"
+    if role != "retriever":
+        raise ValueError("Only Retriever uses supplemental reasons")
+    action = "SEARCH"
     if teacher["final"].strip() == "SKIP":
         action = "SKIP"
     return {"qid": qid, "action": action, **visible}
@@ -107,6 +109,8 @@ def _pending(teachers):
 
 def export(data: Path, role: str, work: Path) -> int:
     """Only individual lines of questions.jsonl may be given to the annotator."""
+    if role != "retriever":
+        raise ValueError("Only Retriever uses supplemental reasons")
     teachers, inputs = _sources(data, role)
     if (data / f"{role}_reasons.jsonl").exists():
         raise FileExistsError(f"Existing {role} supplements. Use check.")
@@ -148,15 +152,19 @@ def _join(role, teachers, inputs, supplements):
 def load_teachers(data: Path, role: str) -> dict[str, dict]:
     """Return complete teachers in source order or block training."""
     teachers, inputs = _sources(data, role)
+    if not THINKING[role]:
+        return teachers
     path = data / f"{role}_reasons.jsonl"
     supplements = _rows(path, ANSWER | {"id", "sha256"}) if path.exists() else {}
     return _join(role, teachers, inputs, supplements)
 
 
 def import_answers(data: Path, role: str, work: Path, answers: Path) -> int:
+    if role != "retriever":
+        raise ValueError("Only Retriever uses supplemental reasons")
     teachers, inputs = _sources(data, role)
     private = _rows(work / "private.jsonl", {"id", "qid", "sha256"})
-    fields = {"lines"} if role == "writer" else {"context", "target"}
+    fields = {"context", "target"}
     questions = _rows(work / "questions.jsonl", fields | {"qid", "action"}, key="qid")
     replies = _rows(answers, ANSWER, key="qid")
     if (private.keys() != _pending(teachers) or len(private) != len(questions)
@@ -188,7 +196,7 @@ def main():
     for name in ("export", "import", "check"):
         sub = commands.add_parser(name)
         sub.add_argument("--data", type=Path, required=True)
-        sub.add_argument("--role", choices=ROLES, required=True)
+        sub.add_argument("--role", choices=ROLES if name == "check" else ("retriever",), required=True)
         if name != "check":
             sub.add_argument("--work", type=Path, required=True)
         if name == "import":

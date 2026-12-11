@@ -29,19 +29,22 @@ class Template:
         return "".join(map(chr, ids)).replace("\x00", END)
 
     def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, enable_thinking):
-        if not tokenize or not enable_thinking:
-            raise AssertionError("Both training and generation require thinking")
+        if not tokenize:
+            raise AssertionError("Expected tokenized input")
         self.messages = messages
         text = "".join(f"<|im_start|>{m['role']}\n{m['content']}{END}\n" for m in messages[:2])
         text += "<|im_start|>assistant\n"
         if add_generation_prompt:
-            text += "<think>\n" if self.prefill else ""
+            if not enable_thinking:
+                text += "<think>\n\n</think>\n\n"
+            elif self.prefill:
+                text += "<think>\n"
         else:
             text += self.reply(messages[-1])
         return self.encode(text)
 
     def reply(self, message):
-        return f"<think>\n{message['reasoning_content']}\n</think>\n\n{message['content']}{END}\n"
+        return f"<think>\n{message.get('reasoning_content', '')}\n</think>\n\n{message['content']}{END}\n"
 
 
 class ActionTests(unittest.TestCase):
@@ -55,10 +58,20 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(json.loads(tok.messages[-1]["content"]), fields)
             self.assertNotIn("hidden_", tok.decode(prompt))
 
-    def test_loss_target_includes_the_complete_reason_action_and_one_eos(self):
+    def test_writer_only_supervises_prose_or_skip_and_one_eos(self):
+        tok = Template()
+        for final in (SUMMARY, "SKIP"):
+            prompt, target = sft_tokens(tok, "writer", SCENE, None, final)
+            self.assertNotIn("reasoning_content", tok.messages[-1])
+            self.assertTrue(tok.decode(prompt).endswith("<think>\n\n</think>\n\n"))
+            self.assertEqual(tok.decode(target), final + END)
+            self.assertEqual(parse_completion(tok, prompt, target, "writer"),
+                             {"reason": None, "final": final, "action": final})
+            with self.assertRaises(ValueError):
+                parse_completion(tok, prompt, tok.encode("<think>x</think>" + final + END), "writer")
+
+    def test_retriever_target_includes_the_complete_reason_action_and_one_eos(self):
         for role, row, final, action in (
-            ("writer", SCENE, SUMMARY, SUMMARY),
-            ("writer", SCENE, "SKIP", "SKIP"),
             ("retriever", ROW, SEARCH, json.loads(SEARCH)),
             ("retriever", ROW, "SKIP", {"action": "SKIP"}),
         ):

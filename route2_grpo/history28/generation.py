@@ -45,7 +45,7 @@ def _pad(sequences, pad_id, device, *, left):
 
 
 def action_batch(turns, pad_id, device):
-    """Include the thought, closing tag, final action and one EOS in the loss."""
+    """Mask all template tokens. Only Retriever responses contain a thought."""
     if any(not t.prompt or not t.response for t in turns):
         raise ValueError("Empty prompt or response")
     ids, attention = _pad([t.prompt + t.response for t in turns], pad_id, device, left=False)

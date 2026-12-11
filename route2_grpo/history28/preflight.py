@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .actions import sft_tokens
+from .actions import THINKING, sft_tokens
 from .supplement import ROLES, load_teachers
 
 
@@ -40,7 +40,7 @@ def verify_inputs(data: Path):
     for name, digest in files.items():
         if sha(data / name) != digest:
             raise ValueError(f"Input changed: {name}")
-    # Collect *both* missing-reason notices before a tokenizer or CUDA device is touched.
+    # Check teacher actions and required Retriever reasons before loading a tokenizer.
     teachers, problems = {}, []
     for role in ROLES:
         try:
@@ -49,7 +49,7 @@ def verify_inputs(data: Path):
             problems.append(f"{role}: {exc}")
             continue
         path = data / f"{role}_reasons.jsonl"
-        if path.exists():
+        if THINKING[role] and path.exists():
             files[path.name] = sha(path)
     if problems:
         raise ValueError("Teacher data incomplete. See 补标.md\n" + "\n".join(problems))
@@ -91,7 +91,8 @@ def encode_teachers(tok, teachers, scenes, train, limits, context):
                 raise ValueError(f"{uid}: teacher requires {len(response)} tokens; raise --{role}-tokens")
             turns.append(Turn(prompt, response))
         examples[role] = turns
-        audit[role] = dict(rows=len(turns), supervised_reasons=len(turns),
+        audit[role] = dict(rows=len(turns), thinking=THINKING[role],
+                           supervised_reasons=len(turns) if THINKING[role] else 0,
                            max_prompt=max(len(t.prompt) for t in turns),
                            max_response=max(len(t.response) for t in turns))
     return examples, audit

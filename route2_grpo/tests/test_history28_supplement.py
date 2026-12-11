@@ -78,30 +78,33 @@ class SupplementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing reasons"):
             load_teachers(self.data, "retriever")
 
-    def test_writer_actions_and_integrity_after_join(self):
-        questions, _ = self.packet("writer")
-        self.assertEqual({q["action"]: q["lines"] for q in questions},
-                         {"WRITE": self.scenes[0]["lines"], "SKIP": self.scenes[1]["lines"]})
-        self.assertTrue(all(q.keys() == {"qid", "action", "lines"} for q in questions))
-        import_answers(self.data, "writer", self.work, self.answers)
-        self.assertEqual(list(load_teachers(self.data, "writer")), [self.first, self.second])
-        path = self.data / "writer_reasons.jsonl"
+    def test_writer_uses_original_actions_without_supplements(self):
+        self.assertEqual(list(load_teachers(self.data, "writer").values()), self.writer)
+        with self.assertRaisesRegex(ValueError, "Only Retriever"):
+            export(self.data, "writer", self.work)
+        with self.assertRaisesRegex(ValueError, "Only Retriever"):
+            import_answers(self.data, "writer", self.work, self.answers)
+
+    def test_retriever_integrity_after_join(self):
+        self.packet("retriever")
+        import_answers(self.data, "retriever", self.work, self.answers)
+        path = self.data / "retriever_reasons.jsonl"
         rows = read(path)
         rows[0]["reason"] = "Changed after import."
         write(path, rows)
         with self.assertRaisesRegex(ValueError, "SHA-256"):
-            load_teachers(self.data, "writer")
+            load_teachers(self.data, "retriever")
 
     def test_reject_bad_replies_before_writing_any_rows(self):
-        _, (a, b) = self.packet("writer")
-        invalid = [[a], [a, a], [a, {**b, "qid": "wrong"}], [a, {**b, "label": "anger"}],
-                   [a, {**b, "action": a["action"]}]]
-        invalid.extend([a, {**b, "reason": bad}] for bad in [None, " ", "</think>", "<|im_end|>"])
+        _, (a,) = self.packet("retriever")
+        invalid = [[], [a, a], [{**a, "qid": "wrong"}], [{**a, "label": "anger"}],
+                   [{**a, "action": "SKIP"}]]
+        invalid.extend([{**a, "reason": bad}] for bad in [None, " ", "</think>", "<|im_end|>"])
         for rows in invalid:
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 write(self.answers, rows)
-                import_answers(self.data, "writer", self.work, self.answers)
-            self.assertFalse((self.data / "writer_reasons.jsonl").exists())
+                import_answers(self.data, "retriever", self.work, self.answers)
+            self.assertFalse((self.data / "retriever_reasons.jsonl").exists())
 
     def test_reject_changed_question_and_stale_action(self):
         (q,), _ = self.packet("retriever")
@@ -121,7 +124,7 @@ class SupplementTests(unittest.TestCase):
         self.freeze()
         for role in ("writer", "retriever"):
             with self.subTest(role=role), self.assertRaisesRegex(ValueError, "training"):
-                export(self.data, role, self.work)
+                load_teachers(self.data, role)
         write(self.data / "train.jsonl", self.train[:1])
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             export(self.data, "retriever", self.work)

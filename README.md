@@ -6,7 +6,7 @@
 
 Qwen2.5-7B 七分类头的训练命令和数据说明见[最近三个场景与人物卡的 fold 0 消融](docs/recent_scene_fold0.md)。
 
-Friends 058 使用 [Qwen3-4B 的三个独立 LoRA](route2_grpo/history28/pipeline.py) 学习场景摘要、检索和 28 类情绪识别。先按 `gp/experiment/058_Friends记忆写入召回与情绪识别/补标.md` 补齐训练理由。该目录的 README 说明离线环境、训练阶段、奖励和消融。
+Friends 058 使用 [Qwen3-4B 的三个独立 LoRA](route2_grpo/history28/pipeline.py) 学习场景摘要、检索和 28 类情绪识别。Writer 直接学习摘要或跳过。Retriever 暂时保留 CoT，理由补标说明见 `gp/experiment/058_Friends记忆写入召回与情绪识别/补标.md`。该目录的 README 说明离线环境、训练阶段、奖励和消融。
 
 用 Astra 检索词训练的原版 Fold 0 分类头去掉全部记忆后，可从学校服务器的 `friends` 目录运行 `python -m route2_grpo.evaluation.astra_fold0_no_memory --bundle-dir "$BASE/bundle" --model-dir "$BASE/models/Qwen2.5-7B-Instruct"`。结果保存在持久盘的 `experiment/030_Astra检索词分类头_fold0_去除全部记忆/runs/fold0/`。
 
