@@ -1,38 +1,29 @@
-"""Synthetic training-like scenes only. No model weights or annotated data needed."""
+"""Synthetic scene banks, queries and Reader. No model or real test data required."""
 import io
 import json
 import tempfile
 import unittest
-import weakref
-from collections import Counter
 from contextlib import redirect_stdout
 from pathlib import Path
 
 from route2_grpo.history28.evaluation import evaluate, report
-from route2_grpo.history28.retrieval import fixed_query
 
 
 class FakeReader:
-    def __init__(self, stage, counts):
-        self.stage, self.counts = stage, counts
+    def __init__(self):
+        self.calls = []
 
-    def queries(self, rows):
-        self.counts[self.stage] += len(rows)
-        return [("ticket beach" if row["order"] else "", object()) for row in rows]
-
-    def predict(self, rows, index, mode, think, *, queries=None):
-        assert think == (self.stage not in ("d0", "d1"))
-        assert (queries is not None) == (mode == "query")
+    def predict(self, rows, memories):
         result = []
-        for i, row in enumerate(rows):
+        for row, cards in zip(rows, memories, strict=True):
             assert row.keys() == {"id", "episode", "order", "target", "context"}
-            q = queries[i][0] if mode == "query" else fixed_query(row) if mode == "fixed" else ""
-            cards = index.random(row) if mode == "random" else index.search(row, q)
             assert len(cards) <= 3 and all(c["order"] < row["order"] for c in cards)
-            result.append(dict(id=row["id"], pred="L0", probs=[1.0] + [0.0] * 27, query=q,
-                               retrieved=[c["id"] for c in cards],
-                               memory_chars=sum(len(c["text"]) for c in cards),
-                               reason_tokens=2 if think else 0, forced_close=think and not cards))
+            texts = tuple(c["text"] for c in cards)
+            self.calls.append((row["id"], texts))
+            changed = any("rewritten" in text for text in texts)
+            probs = ([0.0, 1.0] if changed else [1.0, 0.0]) + [0.0] * 26
+            result.append(dict(id=row["id"], pred="L1" if changed else "L0",
+                               probs=probs, input_tokens=10 + 2 * len(cards)))
         return result
 
 
@@ -42,77 +33,101 @@ class EvaluationTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
         self.paths = self.out / "predictions"
-        self.scenes = [dict(id=f"s{i}", order=i, episode="a" if i < 4 else "b",
-                            lines=[f"ticket beach {i}" if i < 4 else f"ticket {i}"])
-                       for i in range(9)]
+        self.scenes = [dict(id=f"s{i}", order=i, episode="a" if i < 3 else "b", lines=["scene"])
+                       for i in range(7)]
         self.rows = [dict(id=f"u{i}", order=i, episode=self.scenes[i]["episode"],
-                          target="ticket", context=[]) for i in (0, 4, 7)]
-        self.warm = {s["id"]: 0 for s in self.scenes}
-        self.loaded, self.queries, self.live = [], Counter(), weakref.WeakSet()
-
-    def load_reader(self, stage):
-        self.assertEqual(len(self.live), 0)
-        self.loaded.append(stage)
-        reader = FakeReader(stage, self.queries)
-        self.live.add(reader)
-        return reader
+                          target="ticket", context=[]) for i in (0, 3, 5)]
+        bank = {"s0": "beach", "s1": "ticket", "s2": "beach trip", "s3": "ticket sale",
+                "s4": "beach house", "s5": "beach now", "s6": "beach later"}
+        self.banks = {"sft": bank, "grpo": dict(bank, s1="SKIP", s2="beach rewritten")}
+        self.queries = {}
+        for stage, term, tokens in (("sft", "ticket", 7), ("grpo", "beach", 8)):
+            query = dict(action="search_memory", people=[], keywords=[term])
+            self.queries[stage] = {
+                r["id"]: dict(query=query if r["order"] else {"action": "SKIP"},
+                              valid=True, input_tokens=tokens)
+                for r in self.rows
+            }
+        self.reader = FakeReader()
 
     def run_eval(self):
         with redirect_stdout(io.StringIO()):
-            evaluate(out=self.out, test=self.rows, scenes=self.scenes, load_reader=self.load_reader,
-                     writer_choices={"warm": self.warm, "rl": dict(self.warm, s3=-1)}, batch=2)
+            evaluate(out=self.out, test=self.rows, scenes=self.scenes, reader=self.reader,
+                     banks=self.banks, queries=self.queries, batch=2)
 
     def read(self, name):
         path = self.paths / f"{name}.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()]
 
-    def test_causal_scopes_query_reuse_and_separate_scoring(self):
-        self.run_eval()  # No test-label file exists at inference time.
-        self.assertEqual(self.loaded, ["d0", "d1", "t0", "t1", "q0", "reason_only", "q1"])
-        self.assertEqual(self.queries, {"q0": 3, "reason_only": 3, "q1": 3})
-        self.assertEqual(len(list(self.paths.glob("*.jsonl"))), 20)
-        for name in ("q1", "t1_cross", "q1_cross", "writer_warm"):
-            self.assertEqual(self.read(name)[2]["retrieved"], ["s3", "s2", "s1"])
-        for name in ("t1", "t1_same", "q1_fixed", "q1_same", "writer_rl_same"):
-            self.assertEqual(self.read(name)[2]["retrieved"], ["s6", "s5", "s4"])
-        self.assertEqual(self.read("writer_rl")[2]["retrieved"], ["s2", "s1", "s0"])
-        self.assertEqual(self.read("writer_rl_none"), self.read("q1_none"))
-        self.assertEqual(self.read("q1_same")[1]["retrieved_count"], 0)
-        self.assertEqual(self.read("q1_random")[2]["retrieved_count"], 3)
+    def test_factorial_conditions_causal_scopes_and_prompt_reuse(self):
+        self.run_eval()  # There is no test-label file at generation time.
+        self.assertEqual({p.stem for p in self.paths.glob("*.jsonl")},
+                         {"A", "B", "C", "D", "Local", "Within-Episode"})
+        self.assertEqual(self.read("A")[2]["retrieved"], ["s3", "s1"])
+        self.assertEqual(self.read("C")[2]["retrieved"], ["s3"])
+        for name in ("B", "D"):
+            self.assertEqual(self.read(name)[2]["retrieved"], ["s4", "s2", "s0"])
+        self.assertEqual(self.read("B")[2]["pred"], "L0")
+        self.assertEqual(self.read("D")[2]["pred"], "L1")
+        within = self.read("Within-Episode")
+        self.assertEqual([r["retrieved"] for r in within], [[], [], ["s4"]])
+        self.assertEqual(within[2]["query"], self.read("D")[2]["query"])
+        for row in self.read("Local"):
+            self.assertEqual(row["retrieved"], [])
+            self.assertIsNone(row["query"])
+            self.assertEqual(row["retriever_input_tokens"], 0)
+        self.assertEqual(self.read("A")[0]["retriever_input_tokens"], 7)
+        self.assertEqual(self.read("D")[0]["retriever_input_tokens"], 8)
+        self.assertEqual(self.reader.calls.count(("u0", ())), 1)
+        self.assertEqual(len(set(self.reader.calls)), len(self.reader.calls))
+
+    def test_report_on_saved_predictions_and_offline_writer_cost(self):
+        self.run_eval()
 
         def save_rows(name, rows):
             (self.out / name).write_text("".join(json.dumps(r) + "\n" for r in rows))
 
         save_rows("test.jsonl", self.rows)
-        save_rows("test_labels.jsonl", [dict(id=r["id"], sol="L0", sol_local="L0", gemini=None)
+        save_rows("test_labels.jsonl", [dict(id=r["id"], sol="L1", sol_local="L0", gemini=None)
                                         for r in self.rows])
         (self.out / "labels.json").write_text(json.dumps([f"L{i}" for i in range(28)]))
+        writer = {stage: dict(count=7, mean_input_tokens=22.5) for stage in self.banks}
+        (self.out / "writer_tokens.json").write_text(json.dumps(writer))
+        (self.out / "writer_grpo").mkdir()
+        stats = dict(attempts=2, updates=1, zero_variance_groups=1)
+        (self.out / "writer_grpo" / "updates.json").write_text(json.dumps(stats))
         result = report(self.out, self.out, draws=10)
         self.assertEqual(result, json.loads((self.out / "summary.json").read_text()))
-        self.assertEqual(len(result["comparisons"]), 18)
-        self.assertEqual(result["label_sensitivity"]["changed"], 0)
-        self.assertEqual(result["comparisons"]["q1->writer_rl"]["bootstrap"]["episodes"], 2)
-        d = result["conditions"]["q1"]["diagnostics"]
-        self.assertEqual(d["mean_retrieved"], 2)
-        self.assertEqual(d["zero_hit_rate"], 1 / 3)
-        self.assertEqual(d["cross_episode_hit_share"], 1)
-        self.assertEqual(d["forced_close_rate"], 1 / 3)
-        self.assertIsNone(result["conditions"]["d0"]["diagnostics"]["forced_close_rate"])
-        self.assertIn("writer_rl_same → writer_rl", (self.out / "results.md").read_text())
+        self.assertEqual(set(result["comparisons"]), {
+            "A->B", "C->D", "A->C", "B->D", "A->D",
+            "Local->Within-Episode", "Within-Episode->D", "Local->D",
+        })
+        self.assertEqual(result["comparisons"]["B->D"]["corrected_ids"], ["u3", "u5"])
+        self.assertEqual(result["comparisons"]["Local->D"]["net_correct"], 2)
+        self.assertAlmostEqual(result["interaction"]["accuracy"]["estimate"], 2 / 3)
+        self.assertEqual(result["writer_tokens"], writer)
+        self.assertEqual(result["writer_training"], stats)
+        tokens = result["conditions"]["D"]["mean_input_tokens"]
+        self.assertEqual(tokens["reader"], 40 / 3)
+        self.assertEqual(tokens["retriever"], 8)
+        self.assertEqual(tokens["total"], 64 / 3)
+        self.assertEqual(result["conditions"]["Local"]["mean_input_tokens"]["total"], 10)
+        markdown = (self.out / "results.md").read_text()
+        self.assertIn("Within-Episode → D", markdown)
+        self.assertIn("D（Full-History）", markdown)
+        self.assertIn("D − C − B + A", markdown)
 
     def test_resume_uneven_prefixes_and_reject_mismatched_id(self):
         self.run_eval()
-        self.loaded.clear()
-        self.queries.clear()
+        self.reader.calls.clear()
         self.run_eval()
-        self.assertEqual(self.loaded, [])
-        a, b = self.paths / "q1.jsonl", self.paths / "writer_rl.jsonl"
+        self.assertEqual(self.reader.calls, [])
+        a, b = self.paths / "A.jsonl", self.paths / "D.jsonl"
         orig_a, orig_b = a.read_bytes(), b.read_bytes()
         a.write_bytes(orig_a.splitlines()[0] + b'\n{"id": "u')
-        b.write_bytes(b"\n".join(orig_b.splitlines()[:2]))  # complete row, no final newline
+        b.write_bytes(b"\n".join(orig_b.splitlines()[:2]))  # Valid row, no final newline.
         self.run_eval()
-        self.assertEqual(self.loaded, ["q1"])
-        self.assertEqual(self.queries, {"q1": 2})
+        self.assertEqual(sorted(uid for uid, _ in self.reader.calls), ["u3", "u5", "u5"])
         self.assertEqual((a.read_bytes(), b.read_bytes()), (orig_a, orig_b))
         a.write_bytes(orig_a.replace(b"u0", b"u9", 1))
         with self.assertRaisesRegex(ValueError, "unexpected prediction ID"):

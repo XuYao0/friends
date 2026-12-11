@@ -50,7 +50,7 @@ def _encode(rows, ids, labels, field):
     return np.asarray(codes)
 
 
-def _load_gold(data: Path, reference="sol") -> _Gold:
+def _load_gold(data: Path) -> _Gold:
     labels = json.loads((data / "labels.json").read_text(encoding="utf-8"))
     if (
         not isinstance(labels, list)
@@ -69,7 +69,7 @@ def _load_gold(data: Path, reference="sol") -> _Gold:
         labels=labels,
         ids=ids,
         episode=np.unique(episodes, return_inverse=True)[1],
-        sol=_encode(votes, ids, labels, reference),
+        sol=_encode(votes, ids, labels, "sol"),
         gemini=_encode(votes, ids, labels, "gemini"),
     )
 
@@ -78,8 +78,7 @@ def _predictions(gold, predictions):
     rows = _index(predictions, "predictions", set(gold.ids))
     pred = _encode(rows, gold.ids, gold.labels, "pred")
     if not any("probs" in row for row in predictions):
-        return pred, None
-    probabilities = []
+        return pred
     for uid in gold.ids:
         values = rows[uid].get("probs")
         if (
@@ -89,8 +88,7 @@ def _predictions(gold, predictions):
             or abs(sum(values) - 1.0) > 1e-5
         ):
             raise ValueError(f"{uid}: expected probabilities for all labels summing to 1")
-        probabilities.append(values)
-    return pred, np.asarray(probabilities, dtype=float)
+    return pred
 
 
 def _f1(support, predicted, hits):
@@ -107,42 +105,20 @@ def _hard_metrics(labels, target, pred):
     return {
         "n": n,
         "hits": int(hits.sum()),
-        "accuracy": float(hits.sum() / n) if n else None,
         "weighted_f1": float(f1 @ support / n) if n else None,
+        "accuracy": float(hits.sum() / n) if n else None,
         "macro_f1": float(f1.mean()) if n else None,
-        "classes_present": int(np.count_nonzero(support)),
-        "classes_predicted": int(np.count_nonzero(predicted)),
-        "per_class": {
-            label: {
-                "support": int(support[i]),
-                "predicted": int(predicted[i]),
-                "precision": float(hits[i] / max(1, predicted[i])),
-                "recall": float(hits[i] / max(1, support[i])),
-                "f1": float(f1[i]),
-            }
-            for i, label in enumerate(labels)
-        },
-    }
-
-
-def _probability_scores(probs, target):
-    """Score against a one-hot reference or each item's normalized primary votes."""
-    return {
-        "brier": float(np.square(probs - target).sum(axis=1).mean()),
-        "log_score": float((target * np.log(np.maximum(probs, 1e-15))).sum(axis=1).mean()),
     }
 
 
 def score(data: Path, predictions: list[dict]) -> dict:
     """Align by ID in test order. Use the saved decision for all hard scores."""
     gold = _load_gold(data)
-    pred, probs = _predictions(gold, predictions)
+    pred = _predictions(gold, predictions)
     valid = gold.gemini >= 0
-    sol_hit = pred == gold.sol
-    gemini_hit = pred == gold.gemini
-    either = sol_hit | gemini_hit
-    vote_hit = (sol_hit.astype(int) + gemini_hit) / (1 + valid)
-    result = {
+    # An abstention is encoded as -1, so only Sol can contribute on that item.
+    either = (pred == gold.sol) | (pred == gold.gemini)
+    return {
         "n": len(pred),
         "episodes": len(np.unique(gold.episode)),
         "macro_f1_policy": "All 28 classes, zero division = 0. Empty subsets return null averages.",
@@ -150,29 +126,13 @@ def score(data: Path, predictions: list[dict]) -> dict:
         "gemini": _hard_metrics(gold.labels, gold.gemini[valid], pred[valid]),
         "either_primary_hits": int(either.sum()),
         "either_primary_accuracy": float(either.mean()),
-        "average_vote_hit_rate": float(vote_hit.mean()),
-        "probability_scores": None,
     }
-    if probs is not None:
-        one_hot = np.eye(len(gold.labels))
-        sol = one_hot[gold.sol]
-        votes = sol.copy()
-        votes[valid] = (sol[valid] + one_hot[gold.gemini[valid]]) / 2
-        result["probability_scores"] = {
-            "definition": (
-                "Mean sum of squared class errors (Brier, 0 to 2) and mean target-weighted "
-                "ln(p), p floored at 1e-15."
-            ),
-            "sol": _probability_scores(probs, sol),
-            "votes": _probability_scores(probs, votes),
-        }
-    return result
 
 
-def _paired(data, draws, seed, reference="sol"):
+def _paired(data, draws, seed):
     if not isinstance(draws, int) or draws < 1:
         raise ValueError("draws must be a positive integer")
-    gold = _load_gold(data, reference)
+    gold = _load_gold(data)
     episodes = len(np.unique(gold.episode))
     rng = np.random.default_rng(seed)
     weights = rng.multinomial(episodes, [1 / episodes] * episodes, size=draws)
@@ -190,7 +150,11 @@ def _paired(data, draws, seed, reference="sol"):
     def estimates(pred):
         hits = counts(gold.sol, pred == gold.sol)
         f1 = _f1(support, counts(pred), hits)
-        return hits.sum(axis=1) / n, (support * f1).sum(axis=1) / n
+        return {
+            "weighted_f1": (support * f1).sum(axis=1) / n,
+            "accuracy": hits.sum(axis=1) / n,
+            "macro_f1": f1.mean(axis=1),
+        }
 
     return gold, estimates
 
@@ -204,65 +168,47 @@ def delta(base, new):
 
 
 def interaction(data, predictions, *, draws=10000, seed=42):
-    """Additional effect of generated reasoning with fixed memory, versus without it."""
+    """Retriever gain with the GRPO writer minus its gain with the SFT writer."""
     gold, estimates = _paired(data, draws, seed)
-    values = {k: estimates(_predictions(gold, predictions[k])[0]) for k in ("t1", "d1", "t0", "d0")}
-    return {metric: delta(values["t0"][i] - values["d0"][i],
-                          values["t1"][i] - values["d1"][i])
-            for i, metric in enumerate(("accuracy", "weighted_f1"))}
-
-
-def label_sensitivity(data, predictions, *, draws=10000, seed=42):
-    """Rescore identical decisions under each Sol reference, with matched episode draws."""
-    history, score_history = _paired(data, draws, seed)
-    local, score_local = _paired(data, draws, seed, "sol_local")
-    changed = history.sol != local.sol
-    counts, effects = {}, {}
-    for name, rows in predictions.items():
-        pred, _ = _predictions(history, rows)
-        h = int(((pred == history.sol) & changed).sum())
-        l = int(((pred == local.sol) & changed).sum())
-        counts[name] = {"history": h, "local": l, "neither": int(changed.sum()) - h - l}
-        if name in ("d0", "t0", "d1", "t1"):
-            effects[name] = (score_local(pred), score_history(pred))
-    contrasts = {}
-    for d, t in (("d0", "t0"), ("d1", "t1")):
-        contrasts[d + "->" + t] = {}
-        for i, metric in enumerate(("accuracy", "weighted_f1")):
-            a, b = [effects[t][r][i] - effects[d][r][i] for r in range(2)]
-            contrasts[d + "->" + t][metric] = dict(local=float(a[0]), history=float(b[0]),
-                                                      difference=delta(a, b))
-    return {"changed": int(changed.sum()), "predictions_on_changed": counts,
-            "reasoning_effect": contrasts}
+    arms = {name: estimates(_predictions(gold, predictions[name])) for name in "ABCD"}
+    return {
+        metric: delta(arms["B"][metric] - arms["A"][metric],
+                      arms["D"][metric] - arms["C"][metric])
+        for metric in arms["A"]
+    }
 
 
 def compare(data: Path, baseline: list[dict], candidate: list[dict], *, draws=10000, seed=42) -> dict:
     """Paired candidate-minus-baseline changes against Sol, resampling whole episodes."""
     gold, estimates = _paired(data, draws, seed)
-    before, _ = _predictions(gold, baseline)
-    after, _ = _predictions(gold, candidate)
-    episodes = len(np.unique(gold.episode))
-    base_acc, base_f1 = estimates(before)
-    new_acc, new_f1 = estimates(after)
+    before = _predictions(gold, baseline)
+    after = _predictions(gold, candidate)
+    base, new = estimates(before), estimates(after)
     corrected = (before != gold.sol) & (after == gold.sol)
     regressed = (before == gold.sol) & (after != gold.sol)
+    changes = [
+        {
+            "id": gold.ids[i],
+            "sol": gold.labels[gold.sol[i]],
+            "before": gold.labels[before[i]],
+            "after": gold.labels[after[i]],
+            "change": "corrected" if corrected[i] else "regressed",
+        }
+        for i in np.flatnonzero(corrected | regressed)
+    ]
     return {
         "n": len(gold.ids),
         "reference": "sol",
         "direction": "candidate minus baseline",
-        "bootstrap": {"unit": "episode", "episodes": episodes, "draws": draws, "seed": seed},
-        "delta_accuracy": delta(base_acc, new_acc),
-        "delta_weighted_f1": delta(base_f1, new_f1),
+        "bootstrap": {"unit": "episode", "episodes": len(np.unique(gold.episode)),
+                      "draws": draws, "seed": seed},
+        **{f"delta_{metric}": delta(base[metric], new[metric]) for metric in base},
+        "corrected": int(corrected.sum()),
+        "regressed": int(regressed.sum()),
+        "net_correct": int(corrected.sum() - regressed.sum()),
         "corrected_ids": [gold.ids[i] for i in np.flatnonzero(corrected)],
         "regressed_ids": [gold.ids[i] for i in np.flatnonzero(regressed)],
-        "by_emotion": {
-            label: {
-                "support": int((gold.sol == i).sum()),
-                "corrected": int((corrected & (gold.sol == i)).sum()),
-                "regressed": int((regressed & (gold.sol == i)).sum()),
-            }
-            for i, label in enumerate(gold.labels)
-        },
+        "changes": changes,
     }
 
 

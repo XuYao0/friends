@@ -68,7 +68,7 @@ def advantages(rewards, eps=1e-6):
     return (rewards - mean) / (std + eps)
 
 
-def grpo_loss(logps, old, ref, mask, adv, *, beta=0.04, clip=0.2):
+def grpo_loss(logps, old, ref, mask, adv, *, beta=0.04, clip=0.2, weights=None):
     """Clipped policy loss plus k3 KL, equally weighting trajectories.
 
     A trajectory with no sampled action contributes zero to the batch mean.
@@ -89,4 +89,9 @@ def grpo_loss(logps, old, ref, mask, adv, *, beta=0.04, clip=0.2):
     delta = (reference - current).clamp_max(30)
     kl = delta.expm1() - delta
     loss = (beta * kl - surrogate).masked_fill(~mask, 0)
-    return (loss.sum(-1) / mask.sum(-1).clamp_min(1)).mean()
+    trajectory = loss.sum(-1) / mask.sum(-1).clamp_min(1)
+    if weights is None:
+        return trajectory.mean()
+    if weights.shape != trajectory.shape:
+        raise ValueError("Expected one global weight per trajectory")
+    return (trajectory * weights).sum()

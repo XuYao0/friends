@@ -1,108 +1,132 @@
-"""Small, label-free fixtures for the history28 retrieval contract."""
+"""Fixtures for structured recall, causal retrieval and writer pairing."""
+import json
 import unittest
 
-from route2_grpo.history28.retrieval import (
-    Index, blocks, cards_from_choices, fixed_query, future_groups, parse_query, static_choice,
-)
+from route2_grpo.history28.retrieval import Index, future_groups, parse_query, parse_summary
 
 
 def scene(i, *lines, episode="train"):
     return {"id": f"s{i}", "episode": episode, "order": i, "lines": list(lines)}
 
 
-def question(i, target="ticket", context=()):
-    return {"id": f"q{i}", "episode": "train", "order": i, "target": target, "context": list(context)}
+def question(i):
+    return {"id": f"q{i}", "episode": "train", "order": i, "target": "Clara: Huh?", "context": []}
 
 
-class ExtractTests(unittest.TestCase):
-    def test_spread_contiguous_verbatim_and_bounded(self):
-        lines = [f"Clara: line {i}." for i in range(60)]
-        source = scene(0, *lines)
-        options = blocks(source)
-        self.assertEqual(len(options), 8)
-        self.assertEqual(options, blocks(source))
-        self.assertIn(lines[0], options[0])
-        self.assertIn(lines[-1], options[-1])
-        self.assertTrue(any(lines[25] in text for text in options))
-        for text in options:
-            self.assertIn(text, "\n".join(lines))
-            self.assertLessEqual(len(text.splitlines()), 3)
-            self.assertLessEqual(len(text), 420)
-        self.assertEqual(blocks(scene(1, "x" * 800, "Clara: end.")), ["x" * 420, "Clara: end."])
+def search(*keywords, people=()):
+    return {"action": "search_memory", "people": list(people), "keywords": list(keywords)}
 
-    def test_empty_and_static_choice(self):
-        empty = scene(0, " ", "\t")
-        self.assertEqual(blocks(empty), [])
-        self.assertEqual(static_choice(empty), -1)
-        source = scene(1, "Oh", "yeah", "ok", "Clara: secret concert tickets", "well")
-        picked = blocks(source)[static_choice(source)]
-        self.assertIn("secret concert tickets", picked)
-        self.assertEqual(cards_from_choices([empty, source]),
-                         [{"id": "s1", "order": 1, "text": picked}])
-        self.assertEqual(static_choice(scene(2, "yes")), 0)
 
-    def test_exact_choice_map_and_unique_input(self):
-        a, b = scene(0, "a"), scene(1, "b")
-        self.assertEqual(cards_from_choices([a, b], {"s0": -1, "s1": 0}),
-                         [{"id": "s1", "order": 1, "text": "b"}])
-        for bad in ({}, {"s0": 0, "s1": 0}, {"s0": -2}, {"s0": 1}, {"s0": True}, {"s0": 0.0}):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                cards_from_choices([a], bad)
-        for duplicate in [dict(b, order=0), dict(b, id="s0")]:
-            with self.assertRaises(ValueError):
-                cards_from_choices([a, duplicate])
+def orders(hits):
+    return [c["order"] for c in hits]
+
+
+class ActionTests(unittest.TestCase):
+    def test_059_output_including_people_only(self):
+        self.assertEqual(parse_query("  SKIP\n"), {"action": "SKIP"})
+        for obj in (search("Paul's watch on the floor", "Clara's evening with Paul",
+                           "why Paul left his watch", people=["Clara", "Paul", "Nadia"]),
+                    search(people=["Caleb"]), search("what happened to Chi Chi"),
+                    search(*["x"] * 6, people=["A", "B", "C", "D"])):
+            self.assertEqual(parse_query(json.dumps(obj)), obj)
+
+    def test_invalid_output_is_distinct_from_skipping(self):
+        bad = [search(), search(*["a"] * 7), search(people=["a"] * 5), search("  "),
+               search(1), dict(search("day"), people="Anna"), dict(search("day"), emotion="joy"),
+               {"action": "SKIP"}, {"action": "direct"}, [], None]
+        for text in [*map(json.dumps, bad), None, "", "skip", "search Anna", "SKIP\n{}",
+                     '{"action":"direct","action":"search_memory","people":["A"],"keywords":[]}',
+                     r'{"action":"search_memory","people":[],"keywords":["\u003cthink\u003e"]}']:
+            with self.subTest(raw=text), self.assertRaises(ValueError):
+                parse_query(text)
+
+    def test_free_summary_or_bare_skip(self):
+        prose = "Nadia decides to skip the party.\nClara doesn't know why."
+        self.assertEqual(parse_summary(f"  {prose}\n"), prose)
+        self.assertEqual(parse_summary("SKIP"), "SKIP")
+        for raw in (None, 0, "", "  ", "123", "跳过", "Clara 开心。", "SKIP.", "S K I P",
+                    "SKIP\nA plan.", "A plan.\nSKIP", "<think>try</think>A plan.",
+                    "A plan.<|im_end|>", '{"summary":"A plan."}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse_summary(raw)
 
 
 class RetrievalTests(unittest.TestCase):
-    def test_model_output_and_local_only_query(self):
-        self.assertEqual(parse_query("  Clara, CALEB clara beach taxi hotel ticket train "),
-                         "clara caleb beach taxi hotel ticket")
-        for raw in ("", "  ", "SKIP", "Skip garage", ".*", "x|y", "query: X", "1",
-                    "a\nprint('x')", "<tool>", None, "a" * 10000):
-            self.assertEqual(parse_query(raw), "")
-        row = question(3, "Clara: How is the ticket?", ["Nolan: Yeah, lost my ticket."])
-        self.assertEqual(fixed_query(row), "clara ticket nolan lost")
-        self.assertEqual(fixed_query(dict(row, gold="ignored", history=["else"])), fixed_query(row))
+    def test_exact_bank_coverage_and_unique_scenes(self):
+        a, b = scene(0), scene(1)
+        for invalid in ({}, {"s0": ""}, {"s0": "OK", "s1": "SKIP"}, {"s0": -1}):
+            with self.assertRaises(ValueError):
+                Index([a], invalid)
+        for duplicate in (dict(b, id="s0"), dict(b, order=0)):
+            with self.assertRaises(ValueError):
+                Index([a, duplicate], {s["id"]: "SKIP" for s in (a, duplicate)})
 
-    def test_overlap_then_recency_and_literal_words(self):
-        sources = [scene(0, "Clara TICKET"), scene(1, "ticket ticket ticket"),
-                   scene(2, "Clara"), scene(3, "tickets ticketing"), scene(4, "ticket Clara")]
-        idx = Index(list(reversed(cards_from_choices(sources))))
-        row = question(4)
-        self.assertEqual([c["order"] for c in idx.search(row, "TICKET, ticket Clara")], [0, 2, 1])
-        self.assertEqual([c["order"] for c in idx.search(row, "ticket", k=1)], [1])
-        for q in ("", "skip", "tick", "ticket.*", "concert"):
+    def test_literal_phrases_parts_people_and_recency(self):
+        bank = {"s0": "Paul’s watch went missing.", "s1": "Paul's spare watch.",
+                "s2": "Paul called.", "s3": "Paul called Paul.", "s4": "Paula wore watches.",
+                "s5": "Mrs. Harlow was here.", "s6": "SKIP"}
+        idx = Index([scene(i) for i in reversed(range(7))], bank)
+        row = question(7)
+        act = search("PAUL'S WATCH", "Paul's watch", people=["Paul"])
+        self.assertEqual(orders(idx.search(row, act, k=10)), [0, 1, 3, 2])
+        self.assertEqual(orders(idx.search(row, search(people=["Mrs. Harlow"]))), [5])
+        self.assertEqual(orders(idx.search(row, search("watch"))), [1, 0])
+        for q in (search("watch.*"), search("Paul|Clara"), search("SKIP"), {"action": "SKIP"}):
             self.assertEqual(idx.search(row, q), [])
+        self.assertEqual(idx.search(row, act, k=1),
+                         [{"id": "s0", "order": 0, "episode": "train", "text": bank["s0"]}])
 
-    def test_all_controls_invariant_to_current_and_future(self):
-        row = question(11)
-        sources = [scene(i, "Clara ticket") for i in range(0, 11, 2)]
-        prefix = Index(cards_from_choices(sources))
-        extended = Index(cards_from_choices(sources + [scene(11, "ticket"), scene(12, "ticket")]))
-        self.assertEqual([c["order"] for c in extended.recent(row)], [10, 8, 6])
-        for method, args in (("recent", ()), ("random", ()), ("search", ("ticket",))):
-            run = getattr(extended, method)
-            self.assertEqual(run(row, *args), getattr(prefix, method)(row, *args))
-            self.assertEqual(run(row, *args, k=0), [])
-            self.assertEqual(run(question(0), *args), [])
-            hits = run(row, *args, k=100)
-            self.assertEqual(sorted(c["order"] for c in hits), list(range(0, 11, 2)))
+    def test_only_finished_scenes_and_optional_episode_filter(self):
+        scenes = [scene(0, episode="other"), scene(1), scene(2), scene(3), scene(4)]
+        bank = {s["id"]: "Lost ticket." for s in scenes}
+        row, act = question(3), search("ticket")
+        idx = Index(scenes, bank)
+        prefix = Index(scenes[:3], {s["id"]: bank[s["id"]] for s in scenes[:3]})
+        self.assertEqual(idx.search(row, act), prefix.search(row, act))
+        self.assertEqual(orders(idx.search(row, act)), [2, 1, 0])
+        self.assertEqual(orders(idx.search(row, act, same_episode=True)), [2, 1])
+        self.assertEqual(idx.search(row, act, k=0), [])
+        self.assertEqual(idx.search(question(0), act), [])
 
-    def test_writer_pairs_use_only_earlier_training_sources_and_future_train_questions(self):
-        scenes = [scene(0, "ticket"), scene(1, "ticket", episode="test"), scene(2, "hotel"),
-                  scene(3, "ticket"), scene(10, "ticket")]
+    def test_single_replacement_matches_rebuild_and_does_not_mutate_bank(self):
+        scenes = [scene(0, episode="other"), *[scene(i) for i in range(1, 8)]]
+        bank = {"s0": "SKIP", "s1": "Train ticket.", "s2": "Clara got a ticket.",
+                "s3": "Clara.", "s4": "Clara's train ticket.", "s5": "SKIP",
+                "s6": "Train ticket.", "s7": "SKIP"}
+        idx = Index(scenes, bank)
+        row, act = question(6), search("train ticket", "Clara's", people=["Clara"])
+        original = idx.search(row, act)
+        for sid in bank:
+            for text in ("SKIP", "Unrelated.", "Clara’s train ticket.", "Tickets for Clara."):
+                rebuilt = Index(scenes, {**bank, sid: text})
+                for same in (False, True):
+                    for k in (1, 3, 20):
+                        with self.subTest(scene=sid, text=text, k=k, same_episode=same):
+                            self.assertEqual(
+                                idx.search(row, act, k, same_episode=same, replace=(sid, text)),
+                                rebuilt.search(row, act, k, same_episode=same))
+        self.assertEqual(idx.search(row, act), original)
+        with self.assertRaises(ValueError):
+            idx.search(row, act, replace=("missing", "SKIP"))
+
+    def test_pairs_only_use_full_training_script_and_frozen_training_queries(self):
+        scenes = [scene(0, "Long line " * 80 + "ticket"), scene(1, "ticket", episode="test"),
+                  scene(2, "Clara: Huh?"), scene(3, "ticket"), scene(10, "ticket")]
         rows = [question(i) for i in range(3, 11)]
-        groups = future_groups(scenes, rows, limit=3)
-        self.assertEqual(set(groups), {"s0", "s3"})
-        for sid, group in groups.items():
-            self.assertEqual(len({r["id"] for r in group}), 3)
-            self.assertTrue(all(r["order"] > int(sid[1:]) for r in group))
-        self.assertEqual(groups, future_groups(scenes[::-1], rows[::-1], limit=3))
-        polluted = [dict(r, gold="hotel", nominated_scene="s2") for r in rows]
-        self.assertEqual({k: [r["id"] for r in v] for k, v in groups.items()},
-                         {k: [r["id"] for r in v] for k, v in future_groups(scenes, polluted, limit=3).items()})
-        self.assertEqual(future_groups(scenes, rows, limit=0), {})
-        self.assertEqual(future_groups(scenes, []), {})
+        queries = {row["id"]: search("ticket") for row in rows}
+        queries["q5"] = {"action": "SKIP"}
+        pairs = future_groups(scenes, rows, queries, limit=10)
+        self.assertEqual(set(pairs), {"s0", "s3"})
+        self.assertEqual({r["order"] for r in pairs["s0"]}, {3, 4, 6, 7, 8, 9, 10})
+        self.assertEqual({r["order"] for r in pairs["s3"]}, {4, 6, 7, 8, 9, 10})
+        polluted = [dict(r, gold="ticket", nominated_scene="s2") for r in rows]
+        subset = future_groups(scenes, rows, queries)
+        self.assertEqual(subset, future_groups(scenes[::-1], polluted[::-1], queries))
+        self.assertTrue(all(len(group) == 2 for group in subset.values()))
+        with self.assertRaises(ValueError):
+            future_groups(scenes, rows, {})
+        self.assertEqual(future_groups(scenes, rows, queries, limit=0), {})
+        self.assertEqual(future_groups(scenes, [], {}), {})
 
 
 if __name__ == "__main__":

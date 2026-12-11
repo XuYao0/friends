@@ -1,51 +1,26 @@
 """Greedy evaluation from causal inputs. Only the separate report step opens labels."""
 from __future__ import annotations
 
-import gc
 import json
 import time
 from pathlib import Path
 
-from .retrieval import Index, cards_from_choices, fixed_query
+from .retrieval import Index
 
 
-# Reader checkpoint -> (output name, query mode, candidate pool).
-_STAGES = {
-    "d0": [("d0", "none", "static")],
-    "d1": [("d1", "fixed", "static")],
-    "t0": [("t0", "none", "static")],
-    "t1": [
-        ("t1", "fixed", "static"), ("t1_none", "none", "static"),
-        ("t1_random", "random", "static"), ("t1_same", "fixed", "same"),
-        ("t1_cross", "fixed", "cross"),
-    ],
-    "q0": [("q0", "query", "static")],
-    "reason_only": [("reason_only", "query", "static")],
-    "q1": [
-        ("q1", "query", "static"), ("q1_fixed", "fixed", "static"),
-        ("q1_none", "none", "static"), ("q1_random", "random", "static"),
-        ("q1_same", "query", "same"), ("q1_cross", "query", "cross"),
-        ("writer_warm", "query", "warm"), ("writer_rl", "query", "rl"),
-        ("writer_rl_same", "query", "rl_same"), ("writer_rl_none", "none", "rl"),
-    ],
+# Writer bank, retriever checkpoint. D is also the Full-History endpoint.
+_CONDITIONS = {
+    "A": ("sft", "sft"),
+    "B": ("sft", "grpo"),
+    "C": ("grpo", "sft"),
+    "D": ("grpo", "grpo"),
+    "Local": (None, None),
+    "Within-Episode": ("grpo", "grpo"),
 }
-_PAIRS = [
-    ("d0", "t0"), ("d1", "t1"), ("t0", "t1"), ("d0", "d1"),
-    ("t1_none", "t1"), ("t1_random", "t1"), ("q0", "q1"), ("reason_only", "q1"),
-    ("q1_fixed", "q1"), ("q1_none", "q1"), ("q1_random", "q1"), ("q1_same", "q1"),
-    ("q1", "writer_warm"), ("q1", "writer_rl"), ("writer_warm", "writer_rl"),
-    ("writer_rl_same", "writer_rl"), ("writer_rl_none", "writer_rl"), ("t0", "writer_rl"),
-]
-
-
-class _EpisodePool:
-    def __init__(self, index, episodes, same):
-        self.index, self.episodes, self.same = index, episodes, same
-
-    def search(self, row, query, k=3):
-        # Filter the complete causal ranking, so excluded matches do not use up slots.
-        matches = self.index.search(row, query, k=len(self.episodes))
-        return [c for c in matches if (self.episodes[c["id"]] == row["episode"]) == self.same][:k]
+_PAIRS = (
+    ("A", "B"), ("C", "D"), ("A", "C"), ("B", "D"), ("A", "D"),
+    ("Local", "Within-Episode"), ("Within-Episode", "D"), ("Local", "D"),
+)
 
 
 def _resume(path, test):
@@ -64,6 +39,8 @@ def _resume(path, test):
                 break
             if count >= len(test) or row["id"] != test[count]["id"]:
                 raise ValueError(f"{path}: unexpected prediction ID at row {count + 1}")
+            if row.get("condition") != path.stem:
+                raise ValueError(f"{path}: unexpected condition at row {count + 1}")
             count += 1
             if not line.endswith(b"\n"):
                 f.seek(0, 2)
@@ -72,103 +49,93 @@ def _resume(path, test):
     return count
 
 
-def _predict(reader, rows, index, mode, think, queries, cache):
-    """Reuse identical greedy inputs within this checkpoint and batch.
+def _predict(reader, rows, name, indexes, queries, cache):
+    """Share identical frozen Reader inputs, keeping each condition's own search trace."""
+    writer, retriever = _CONDITIONS[name]
+    within = name == "Within-Episode"
+    memories, searches, keys = [], [], []
+    for row in rows:
+        search, cards = None, []
+        if retriever:
+            search = queries[retriever][row["id"]]
+            cards = indexes[writer].search(row, search["query"], same_episode=within)
+            if any(c["order"] >= row["order"] or (within and c["episode"] != row["episode"])
+                   for c in cards):
+                raise ValueError(f"{name}: ineligible memory for {row['id']}")
+        memories.append(cards)
+        searches.append(search)
+        # Only the text is visible to the Reader. Two writers can give one scene different texts.
+        keys.append((row["id"], tuple(c["text"] for c in cards)))
 
-    The query action is shared across generated-query variants only. The key
-    includes the text, since a writer may change a card while keeping its ID.
-    """
-    keys, sources = [], []
-    for i, row in enumerate(rows):
-        if mode == "query":
-            cards = index.search(row, queries[i][0])
-        elif mode == "fixed":
-            cards = index.search(row, fixed_query(row))
-        elif mode == "random":
-            cards = index.random(row)
-        else:
-            cards = []
-        keys.append((row["id"], mode, tuple(c["text"] for c in cards)))
-        sources.append([c["id"] for c in cards])
     fresh = [i for i, key in enumerate(keys) if key not in cache]
     if fresh:
-        kwargs = {"queries": [queries[i] for i in fresh]} if mode == "query" else {}
-        preds = reader.predict([rows[i] for i in fresh], index, mode, think, **kwargs)
+        preds = reader.predict([rows[i] for i in fresh], [memories[i] for i in fresh])
         for i, pred in zip(fresh, preds, strict=True):
-            if pred["id"] != rows[i]["id"] or pred["retrieved"] != sources[i]:
-                raise ValueError(f"Inconsistent prediction or retrieval for {rows[i]['id']}")
+            if pred["id"] != rows[i]["id"]:
+                raise ValueError(f"{name}: unexpected Reader ID for {rows[i]['id']}")
             cache[keys[i]] = pred
-    return [dict(cache[key], retrieved=sids) for key, sids in zip(keys, sources)]
+
+    for key, cards, search in zip(keys, memories, searches, strict=True):
+        pred = cache[key]
+        reader_tokens = pred["input_tokens"]
+        retriever_tokens = search["input_tokens"] if search else 0
+        yield {
+            "id": pred["id"], "condition": name, "pred": pred["pred"], "probs": pred["probs"],
+            "query": search["query"] if search else None,
+            "query_valid": search["valid"] if search else None,
+            "retrieved": [c["id"] for c in cards],
+            "reader_input_tokens": reader_tokens,
+            "retriever_input_tokens": retriever_tokens,
+            "total_input_tokens": reader_tokens + retriever_tokens,
+        }
 
 
-def evaluate(*, out: Path, test: list[dict], scenes: list[dict], load_reader,
-             writer_choices: dict, batch: int):
+def evaluate(*, out: Path, test: list[dict], scenes: list[dict], reader,
+             banks: dict[str, dict[str, str]], queries: dict[str, dict[str, dict]], batch: int):
+    """Generate the six conditions from fixed predictions of both retrievers and writers."""
     if batch < 1 or not test or len({r["id"] for r in test}) != len(test):
         raise ValueError("Expected unique targets, a nonempty split and a positive batch size")
+    # Restrict both model and search inputs to the public test fields.
+    test = [{k: r[k] for k in ("id", "episode", "order", "target", "context")} for r in test]
     dest = out / "predictions"
     dest.mkdir(parents=True, exist_ok=True)
-    episodes = {s["id"]: s["episode"] for s in scenes}
-    pools = {"static": Index(cards_from_choices(scenes))}
-    for bank in ("warm", "rl"):
-        pools[bank] = Index(cards_from_choices(scenes, writer_choices[bank]))
-    pools["same"] = _EpisodePool(pools["static"], episodes, True)
-    pools["cross"] = _EpisodePool(pools["static"], episodes, False)
-    pools["rl_same"] = _EpisodePool(pools["rl"], episodes, True)
-
-    for stage, variants in _STAGES.items():
-        paths = {name: dest / f"{name}.jsonl" for name, _, _ in variants}
-        offsets = {name: _resume(path, test) for name, path in paths.items()}
-        start = min(offsets.values())
-        if start == len(test):
-            continue
-        reader = load_reader(stage)
-        think = stage not in ("d0", "d1")
-        begin = time.monotonic()
-        written = tick = 0
-        total = sum(len(test) - offset for offset in offsets.values())
-        for i in range(start, len(test), batch):
-            end = min(len(test), i + batch)
-            # One greedy query per target, even when the output files resume at different rows.
-            first = max(i, min((offsets[n] for n, m, _ in variants if m == "query"), default=end))
-            queries = reader.queries(test[first:end]) if first < end else []
-            cache = {}
-            for name, mode, pool in variants:
-                pos = max(i, offsets[name])
-                if pos >= end:
-                    continue
-                rows = test[pos:end]
-                preds = _predict(reader, rows, pools[pool], mode, think,
-                                 queries[pos - first:] if mode == "query" else None, cache)
-                lines = []
-                for row, pred in zip(rows, preds, strict=True):
-                    hits = pred["retrieved"]
-                    pred["retrieved_count"] = len(hits)
-                    pred["cross_episode_count"] = sum(episodes[s] != row["episode"] for s in hits)
-                    lines.append(json.dumps(pred, ensure_ascii=False, allow_nan=False) + "\n")
-                with paths[name].open("a", encoding="utf-8") as f:
-                    f.writelines(lines)
-                written += len(rows)
-                if written // 64 > tick or written == total:
-                    tick = written // 64
-                    rate = written / (time.monotonic() - begin)
-                    print(f"eval {stage} {written}/{total} predictions {rate:.2f}/s", flush=True)
-        del reader
-        gc.collect()
+    paths = {name: dest / f"{name}.jsonl" for name in _CONDITIONS}
+    offsets = {name: _resume(path, test) for name, path in paths.items()}
+    total = sum(len(test) - offset for offset in offsets.values())
+    if not total:
+        return
+    indexes = {stage: Index(scenes, banks[stage]) for stage in ("sft", "grpo")}
+    begin = time.monotonic()
+    written = tick = 0
+    for i in range(min(offsets.values()), len(test), batch):
+        end = min(len(test), i + batch)
+        cache = {}
+        for name, path in paths.items():
+            pos = max(i, offsets[name])
+            if pos >= end:
+                continue
+            predictions = _predict(reader, test[pos:end], name, indexes, queries, cache)
+            with path.open("a", encoding="utf-8") as stream:
+                for pred in predictions:
+                    stream.write(json.dumps(pred, ensure_ascii=False, allow_nan=False) + "\n")
+            written += end - pos
+            if written // 64 > tick or written == total:
+                tick = written // 64
+                rate = written / (time.monotonic() - begin)
+                print(f"eval {written}/{total} predictions {rate:.2f}/s", flush=True)
 
 
-def _diagnostics(rows, think):
-    n = len(rows)
-    count = sum(len(r["retrieved"]) for r in rows)
-    cross = sum(r["cross_episode_count"] for r in rows)
-    return {
-        "mean_retrieved": count / n,
-        "mean_memory_chars": sum(r["memory_chars"] for r in rows) / n,
-        "zero_hit_rate": sum(not r["retrieved"] for r in rows) / n,
-        "cross_episode_hit_share": cross / count if count else None,
-        "cross_episode_target_rate": sum(r["cross_episode_count"] > 0 for r in rows) / n,
-        "forced_close_rate": sum(r["forced_close"] for r in rows) / n if think else None,
-        "mean_reason_tokens": sum(r["reason_tokens"] for r in rows) / n,
-    }
+def _mean_tokens(name, rows):
+    for row in rows:
+        reader = row["reader_input_tokens"]
+        retriever = row["retriever_input_tokens"]
+        if (row["condition"] != name or type(reader) is not int or reader <= 0
+                or type(retriever) is not int or retriever < 0
+                or (retriever == 0) != (name == "Local")
+                or row["total_input_tokens"] != reader + retriever):
+            raise ValueError(f"{name}: inconsistent condition or input tokens for {row['id']}")
+    return {role: sum(r[f"{role}_input_tokens"] for r in rows) / len(rows)
+            for role in ("reader", "retriever", "total")}
 
 
 def _pct(value):
@@ -182,87 +149,90 @@ def _delta(stat):
 
 def _markdown(summary):
     scores = summary["conditions"]
-    first = scores["d0"]
-    rows = [
+    first = scores["A"]
+    lines = [
         "# Friends 28 类情绪识别结果", "",
-        f"共 {first['episodes']} 集、{first['n']} 句。主参考为 Sol 首选，Gemini 有效 {first['gemini']['n']} 句。"
-        "除 Brier 外，以下识别指标均为百分数。Macro-F1 按全部 28 类平均，分母为零时该类计零。", "",
-        "| 条件 | Sol Acc | W-F1 | Macro-F1 | Gemini Acc | 任一首选 | 平均得票率 | Sol Brier |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        f"测试集共 {first['episodes']} 集、{first['n']} 句。六组共用同一个冻结的 Reader。"
+        "主指标为 Sol 加史首选的 W-F1。各项得分单位为 %，Macro-F1 对 28 类取平均，零分母计零。", "",
+        "| 条件 | Writer | Retriever | W-F1 | Acc | Macro-F1 |",
+        "|---|---|---|---:|---:|---:|",
     ]
+    metrics = ("weighted_f1", "accuracy", "macro_f1")
     for name, result in scores.items():
-        sol = result["sol"]
-        values = [sol["accuracy"], sol["weighted_f1"], sol["macro_f1"], result["gemini"]["accuracy"],
-                  result["either_primary_accuracy"], result["average_vote_hit_rate"]]
-        brier = result["probability_scores"]["sol"]["brier"]
-        rows.append(f"| {name} | " + " | ".join(map(_pct, values)) + f" | {brier:.4f} |")
-    rows += [
-        "", "## 检索与推理", "",
-        "每句最多取 3 条。跨集占比按返回条目计算，跨集覆盖率按全部目标句计算。"
-        "强制闭合率按启用推理的目标句计算。无分母或未启用时记为 —。", "",
-        "| 条件 | 平均条数 | 平均字符数 | 无返回 % | 跨集占比 % | 跨集覆盖率 % | 强制闭合 % |",
+        writer, retriever = _CONDITIONS[name]
+        title = "D（Full-History）" if name == "D" else name
+        values = " | ".join(_pct(result["sol"][key]) for key in metrics)
+        lines.append(f"| {title} | {(writer or '—').upper()} | {(retriever or '—').upper()} | {values} |")
+    lines += [
+        "", "Local 只看局部前文。Within-Episode 仅检索本集较早场景。A 至 D 可检索所有较早场景。", "",
+        "## 配对比较", "",
+        f"按整集配对重采样 {summary['draws']} 次，种子 42。差值为后者减前者，单位为百分点，"
+        "方括号内为 95% 区间。改对、改错和净增按 Sol 首选统计，逐句记录见 summary.json。", "",
+        "| 比较 | ΔW-F1 | ΔAcc | ΔMacro-F1 | 改对 | 改错 | 净增 |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for name, result in scores.items():
-        d = result["diagnostics"]
-        rows.append(f"| {name} | {d['mean_retrieved']:.2f} | {d['mean_memory_chars']:.1f} | "
-                    f"{_pct(d['zero_hit_rate'])} | {_pct(d['cross_episode_hit_share'])} | "
-                    f"{_pct(d['cross_episode_target_rate'])} | {_pct(d['forced_close_rate'])} |")
-    rows += [
-        "", "## 配对比较", "",
-        f"按整集配对重采样 {summary['draws']} 次，种子 42。下表为后者减前者的百分点变化及 95% 区间，"
-        "改对和改错均以 Sol 首选为准。", "",
-        "| 比较 | ΔAcc [95% CI] | ΔW-F1 [95% CI] | 改对 | 改错 |", "|---|---:|---:|---:|---:|",
+    for name, pair in summary["comparisons"].items():
+        values = " | ".join(_delta(pair[f"delta_{key}"]) for key in metrics)
+        lines.append(f"| {name.replace('->', ' → ')} | {values} | {pair['corrected']} | "
+                     f"{pair['regressed']} | {pair['net_correct']:+d} |")
+    effect = summary["interaction"]
+    values = " | ".join(_delta(effect[key]) for key in metrics)
+    lines += [
+        f"| 交互效应 D − C − B + A | {values} | — | — | — |", "",
+        "## 每句平均输入 token 数", "",
+        "按各自实际输入的 token 数计算，跳过检索的决策也计入 Retriever 输入。", "",
+        "| 条件 | Reader | Retriever | 在线合计 |", "|---|---:|---:|---:|",
     ]
-    for name, result in summary["comparisons"].items():
-        rows.append(f"| {name.replace('->', ' → ')} | {_delta(result['delta_accuracy'])} | "
-                    f"{_delta(result['delta_weighted_f1'])} | {len(result['corrected_ids'])} | "
-                    f"{len(result['regressed_ids'])} |")
-    effect = summary["reasoning_memory_interaction"]
-    rows += ["", "## 历史是否改变了思考的收益", "",
-             "计算 (T1 − D1) − (T0 − D0)，四组在同一次剧集抽样中计分，数值为百分点。",
-             f"Acc {_delta(effect['accuracy'])}，W-F1 {_delta(effect['weighted_f1'])}。"]
-    secondary = summary["label_sensitivity"]
-    rows += ["", "## 换一套参考标签，思考的收益会变吗", "",
-             "固定所有预测，只切换 Sol 局部与加史首选。训练统一用加史首选。单位为百分点。",
-             "", "| 开启思考 | 局部标签 ΔW-F1 | 加史标签 ΔW-F1 | 两者之差 [95% CI] |",
-             "|---|---:|---:|---:|"]
-    for name, result in secondary["reasoning_effect"].items():
-        v = result["weighted_f1"]
-        rows.append(f"| {name.replace('->', ' → ')} | {v['local']*100:+.2f} | "
-                    f"{v['history']*100:+.2f} | {_delta(v['difference'])} |")
-    rows += ["", f"两轮首选不同的 {secondary['changed']} 句中，各条件的预测如下。",
-             "", "| 条件 | 符合局部 | 符合加史 | 均不符 |", "|---|---:|---:|---:|"]
-    for name, r in secondary["predictions_on_changed"].items():
-        rows.append(f"| {name} | {r['local']} | {r['history']} | {r['neither']} |")
+    for name, result in scores.items():
+        tokens = result["mean_input_tokens"]
+        lines.append(f"| {name} | {tokens['reader']:.2f} | {tokens['retriever']:.2f} | {tokens['total']:.2f} |")
+    lines += [
+        "", "| 离线 Writer | 场景数 | 每场平均输入 token 数 |", "|---|---:|---:|",
+    ]
+    for stage in ("sft", "grpo"):
+        tokens = summary["writer_tokens"][stage]
+        lines.append(f"| {stage.upper()} | {tokens['count']} | {tokens['mean_input_tokens']:.2f} |")
     if "writer_training" in summary:
         stats = summary["writer_training"]
-        rows += ["", f"写入器在 {stats['attempts']} 批中实际更新 {stats['updates']} 批。"]
-        if not stats["updates"]:
-            rows += ["写入策略未获得有效更新，不能将结果解释为强化学习收益。"]
-    return "\n".join(rows) + "\n"
+        lines += ["", f"Writer GRPO 在 {stats['attempts']} 批中实际更新 {stats['updates']} 批。"]
+    lines += [
+        "", "## 补充评分", "",
+        f"Gemini 加史首选有效 {first['gemini']['n']} 句。任一首选命中率按全部 {first['n']} 句计算，"
+        "Gemini 弃权时只看 Sol。单位为 %。", "",
+        "| 条件 | Gemini W-F1 | Gemini Acc | Gemini Macro-F1 | 任一首选命中率 |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for name, result in scores.items():
+        values = " | ".join(_pct(result["gemini"][key]) for key in metrics)
+        lines.append(f"| {name} | {values} | {_pct(result['either_primary_accuracy'])} |")
+    return "\n".join(lines) + "\n"
 
 
 def report(data: Path, out: Path, *, draws=10000) -> dict:
-    from .metrics import compare, score, interaction, label_sensitivity
+    from .metrics import compare, interaction, score
 
     predictions, scores = {}, {}
-    for stage, variants in _STAGES.items():
-        for name, _, _ in variants:
-            with (out / "predictions" / f"{name}.jsonl").open(encoding="utf-8") as f:
-                predictions[name] = rows = [json.loads(line) for line in f]
-            scores[name] = score(data, rows)
-            scores[name]["diagnostics"] = _diagnostics(rows, stage not in ("d0", "d1"))
-    pairs = {f"{a}->{b}": compare(data, predictions[a], predictions[b], draws=draws)
-             for a, b in _PAIRS}
-    summary = {"conditions": scores, "comparisons": pairs, "draws": draws}
-    summary["reasoning_memory_interaction"] = interaction(data, predictions, draws=draws)
-    summary["label_sensitivity"] = label_sensitivity(data, predictions, draws=draws)
-    stats = out / "writer" / "updates.json"
-    if stats.exists():
-        summary["writer_training"] = json.loads(stats.read_text())
-    md = _markdown(summary)
+    for name in _CONDITIONS:
+        with (out / "predictions" / f"{name}.jsonl").open(encoding="utf-8") as stream:
+            rows = [json.loads(line) for line in stream]
+        predictions[name] = rows
+        scores[name] = score(data, rows)
+        scores[name]["mean_input_tokens"] = _mean_tokens(name, rows)
+    summary = {
+        "conditions": scores,
+        "comparisons": {
+            f"{a}->{b}": compare(data, predictions[a], predictions[b], draws=draws)
+            for a, b in _PAIRS
+        },
+        "interaction": interaction(data, predictions, draws=draws),
+        "draws": draws,
+        "writer_tokens": json.loads((out / "writer_tokens.json").read_text(encoding="utf-8")),
+    }
+    updates = out / "writer_grpo" / "updates.json"
+    if updates.exists():
+        summary["writer_training"] = json.loads(updates.read_text(encoding="utf-8"))
+    markdown = _markdown(summary)
     text = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
     (out / "summary.json").write_text(text + "\n", encoding="utf-8")
-    (out / "results.md").write_text(md, encoding="utf-8")
+    (out / "results.md").write_text(markdown, encoding="utf-8")
     return summary
