@@ -30,7 +30,7 @@ BAD = "Airport problem."
 
 
 class TableReader:
-    """No language model. All non-gold columns carry a sentinel score."""
+    """Column zero is a competing emotion whose score depends on the memory."""
 
     def __init__(self):
         self.model = torch.nn.Linear(1, 1)
@@ -57,6 +57,8 @@ class TableReader:
             else:
                 score = -4
             scores[i, TARGETS[row["id"]]] = score
+            scores[i, 0] = -1 if "Airport ticket." in body else -3
+            scores[i, 1] = -4
         return scores
 
 
@@ -68,9 +70,9 @@ class TestHistoryRewards(unittest.TestCase):
         self.reader = TableReader()
         self.index = Index(list(SCENES.values()), BANK)
 
-    def writer(self, pairs, queries=QUERIES):
+    def writer(self, pairs, queries=QUERIES, **kwargs):
         return WriterReward(self.reader, self.index, TARGETS, self.path,
-                            pairs=pairs, queries=queries, train_episodes={"train"})
+                            pairs=pairs, queries=queries, train_episodes={"train"}, **kwargs)
 
     def audit(self):
         return list(map(json.loads, self.path.read_text(encoding="utf-8").splitlines()))
@@ -120,6 +122,53 @@ class TestHistoryRewards(unittest.TestCase):
         self.assertEqual(repeated["reader_input"], b["candidates"][0]["reader_input"])
         # The active SFT index survives all counterfactual substitutions.
         self.assertEqual(self.index.search(A, QUERIES["a"])[0]["text"], BANK["source"])
+
+    def test_retriever_penalizes_the_competitor_under_each_candidate_including_skip(self):
+        actions = [[search("airport"), SKIP]]
+        for weight, expected in [(0, [-2, -4]), (0.5, [-2.5, -4.5]), (1, [-3, -5])]:
+            with self.subTest(weight=weight):
+                reward = RetrievalReward(self.reader, self.index, TARGETS, self.path,
+                                         local_targets={"a": 0}, contrast_lambda=weight)
+                self.assertEqual(reward([A], actions), [expected])
+                record, = self.audit()
+                self.assertEqual(record["contrast_lambda"], weight)
+                views = record["candidates"]
+                self.assertEqual([c["local_logp"] for c in views], [-1, -3])
+                self.assertEqual([c["penalty"] for c in views], [weight, weight])
+                self.assertEqual([c["reward"] for c in views], expected)
+        self.assertEqual(len(self.reader.calls), 3)
+
+    def test_missing_abstaining_same_tied_and_lower_local_votes_have_zero_penalty(self):
+        # On SKIP column 1 ties the target and column 2 is lower.
+        for local in ({}, {"a": None}, {"a": TARGETS["a"]}, {"a": 1}, {"a": 2}):
+            with self.subTest(local=local):
+                reward = RetrievalReward(self.reader, self.index, TARGETS, self.path, local_targets=local)
+                self.assertEqual(reward([A], [[SKIP]]), [[-4]])
+                view = self.audit()[0]["candidates"][0]
+                self.assertEqual(view["penalty"], 0)
+                self.assertEqual(view["local_logp"] is None, local.get("a") is None)
+
+    def test_writer_applies_contrast_before_subtraction_and_averaging(self):
+        pairs = {"source": [A, B]}
+        choices = [[GOOD, BAD, "SKIP"]]
+        reward = self.writer(pairs, local_targets={"a": 0, "b": None})
+        self.assertEqual(reward([SCENES["source"]], choices), [[1, -2, 0]])
+        a, b = self.audit()[0]["questions"]
+        self.assertEqual(a["skip"]["reward"], -5)
+        self.assertEqual([c["penalty"] for c in a["candidates"]], [0, 3, 1])
+        self.assertEqual(a["delta_logp"], [3, -2, 0])
+        self.assertEqual(a["delta_reward"], [4, -4, 0])
+        self.assertEqual(b["delta_reward"], [-2, 0, 0])
+        plain = self.writer(pairs, local_targets={"a": 0, "b": None}, contrast_lambda=0)
+        self.assertEqual(plain([SCENES["source"]], choices), [[0.5, -1, 0]])
+
+    def test_reward_rejects_invalid_weights_labels_and_held_out_votes(self):
+        for weight in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                RetrievalReward(self.reader, self.index, TARGETS, self.path, contrast_lambda=weight)
+        for local in ({"a": 28}, {"a": -1}, {"a": True}, {"test": 0}):
+            with self.assertRaises(ValueError):
+                self.writer({"source": [A]}, local_targets=local)
 
     def test_writer_rejects_nontraining_sources_or_invalid_pairs(self):
         for sid, rows in [

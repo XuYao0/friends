@@ -45,7 +45,7 @@ def _pad(sequences, pad_id, device, *, left):
 
 
 def action_batch(turns, pad_id, device):
-    """Mask all template tokens. Only Retriever responses contain a thought."""
+    """Mask the full prompt, including Qwen3's prefilled empty thinking block."""
     if any(not t.prompt or not t.response for t in turns):
         raise ValueError("Empty prompt or response")
     ids, attention = _pad([t.prompt + t.response for t in turns], pad_id, device, left=False)
@@ -87,7 +87,7 @@ def generate(model, tok, prompts, *, sample, limit, batch, token_budget):
 
 
 def decode(tok, turn, role):
-    """Never index a thought. Preserve invalid output separately from an intentional SKIP."""
+    """Preserve invalid output separately from an intentional SKIP."""
     if role not in ("writer", "retriever"):
         raise ValueError(role)
     record = dict(input_tokens=len(turn.prompt), output_tokens=len(turn.response),
@@ -95,7 +95,7 @@ def decode(tok, turn, role):
                                  clean_up_tokenization_spaces=False))
     key = "summary" if role == "writer" else "query"
     try:
-        parsed = parse_completion(tok, turn.prompt, turn.response, role)
+        parsed = parse_completion(tok, turn.response, role)
     except ValueError as exc:
         # Empty memory for deployment. Invalid rollouts get no policy update.
         record.update(valid=False, error=str(exc))

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from route2_grpo.history28.metrics import compare, interaction, score
+from route2_grpo.history28.metrics import by_local_change, compare, interaction, score
 
 
 class HistoryMetricsTest(unittest.TestCase):
@@ -56,6 +56,24 @@ class HistoryMetricsTest(unittest.TestCase):
         self.assertIsNone(report["gemini"]["macro_f1"])
         self.assertEqual(report["either_primary_accuracy"], report["sol"]["accuracy"])
         json.dumps(report, allow_nan=False)
+
+    def test_local_vote_defines_groups_but_history_defines_correctness(self):
+        votes = [dict(row, sol_local=label) for row, label in zip(self.gold, ("b", "a", None, "abstain"))]
+        self.write("test_labels", votes[::-1])
+        arms = {"Local": self.baseline[::-1], "D": self.predictions}
+        groups = by_local_change(self.data, arms)
+        self.assertEqual({k: g["n"] for k, g in groups.items()}, {"changed": 1, "unchanged": 1, "missing": 2})
+        self.assertEqual(groups["changed"]["conditions"]["D"]["accuracy"], 1.0)
+        self.assertAlmostEqual(groups["changed"]["conditions"]["D"]["macro_f1"], 1 / 28)
+        self.assertEqual(groups["changed"]["comparisons"]["Local->D"]["corrected_ids"], ["u1"])
+        self.assertEqual(groups["unchanged"]["comparisons"]["Local->D"]["regressed_ids"], ["u2"])
+        missing = groups["missing"]["comparisons"]["Local->D"]
+        self.assertEqual((missing["corrected"], missing["regressed"], missing["net_correct"]), (1, 1, 0))
+        self.write("test_labels", self.gold)
+        self.assertEqual(set(by_local_change(self.data, arms)), {"missing"})
+        self.write("test_labels", [dict(v, sol_local="invalid") for v in self.gold])
+        with self.assertRaisesRegex(ValueError, "sol_local"):
+            by_local_change(self.data, arms)
 
     def test_pairing_in_test_order_and_whole_episode_intervals(self):
         report = compare(self.data, self.baseline[::-1], self.predictions[::-1], draws=500)

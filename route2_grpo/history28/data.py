@@ -1,4 +1,4 @@
-"""Rebuild experiment 058 from the screenplay and two readers' history votes."""
+"""Rebuild 058 from the screenplay and paired local/history votes."""
 
 from __future__ import annotations
 
@@ -44,6 +44,17 @@ def digest(path: Path) -> str:
     return sha256(path.read_bytes()).hexdigest()
 
 
+def local_primary(row, labels):
+    """Sol's local competitor is optional. Never substitute a Gemini vote."""
+    local = row.get("local") or {}
+    vote = (local.get("sol") or {}).get("primary")
+    if vote in (None, "abstain"):
+        return None
+    if vote not in labels:
+        raise ValueError(f"Invalid Sol local primary for {row['id']}: {vote!r}")
+    return vote
+
+
 def read_votes(path: Path, labels: list[str]) -> dict[str, dict]:
     votes = {}
     with path.open(encoding="utf-8") as source:
@@ -53,7 +64,8 @@ def read_votes(path: Path, labels: list[str]) -> dict[str, dict]:
             sol, gemini = history["sol"]["primary"], history["gemini"]["primary"]
             if uid in votes or sol not in labels or gemini not in [*labels, "abstain"]:
                 raise ValueError(f"Duplicate ID or invalid primary vote in {path}: {uid}")
-            votes[uid] = {"id": uid, "sol": sol, "gemini": None if gemini == "abstain" else gemini}
+            votes[uid] = {"id": uid, "sol": sol, "gemini": None if gemini == "abstain" else gemini,
+                          "sol_local": local_primary(row, labels)}
     return votes
 
 
@@ -152,22 +164,15 @@ def export(experiment: Path) -> dict:
     # Use only the frozen English renderer and name replacement from 052.
     script = materials["scripts"](anonymize._text)
     scenes, targets, counts = reconstruct(script, votes["train"].keys() | votes["test"].keys(), residual=anonymize.RESIDUAL)
-    # Retain the local reference only for a second scoring pass on the very
-    # same predictions. It is never a training target or a model input.
-    for line in (inventory / "test/votes.jsonl").read_text().splitlines():
-        item = json.loads(line)
-        label = item["local"]["sol"]["primary"]
-        if label not in labels:
-            raise ValueError(f"Missing local test reference for {item['id']}")
-        votes["test"][item["id"]]["sol_local"] = label
     manifest = {
         "scene_count": len(scenes),
         "script_episodes": len({row["episode"] for row in scenes}),
         "script_counts": counts,
         "order": "Zero-based across nonempty scenes. Only scene.order < target.order is eligible.",
         "context": "Up to 12 earlier same-scene utterances and intervening actions. No headings.",
-        "annotations": "History primary votes. Gemini abstain is null. Test adds Sol's local primary for secondary scoring.",
-        "test_reference_changes": sum(r["sol"] != r["sol_local"] for r in votes["test"].values()),
+        "annotations": "Sol history is the target. Sol local is for training rewards and test grouping only. Abstentions are null.",
+        "test_reference_changes": sum(r["sol_local"] is not None and r["sol"] != r["sol_local"]
+                                      for r in votes["test"].values()),
         "qa": "Archived inputs are read for parity checks only. Global alias rules follow main6_v1.",
         "splits": {},
         "source_sha256": {str(path): digest(base / path) for path in sources},

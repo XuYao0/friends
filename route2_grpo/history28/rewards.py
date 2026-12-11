@@ -1,4 +1,4 @@
-"""Frozen 28-way Reader rewards for retrieval and single-scene writing."""
+"""Emotion contrastive rewards from the same frozen Reader distribution per memory."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -30,7 +30,7 @@ class _ReaderBatch:
         return view
 
     @torch.no_grad()
-    def score(self, reader, targets):
+    def score(self, reader, targets, local_targets, contrast_lambda):
         if not self.unique:
             return
         if reader.model.training or reader.head.training:
@@ -40,18 +40,40 @@ class _ReaderBatch:
         logp = reader.logprobs(rows, memories)
         if logp.shape != (len(rows), 28):
             raise ValueError("Expected one 28-class Reader output per unique input")
-        gold = torch.tensor([targets[row["id"]] for row in rows], device=logp.device)
-        scores = logp.gather(1, gold[:, None]).flatten().tolist()
-        if not all(map(isfinite, scores)):
-            raise ValueError("Nonfinite Reader reward")
+        # Reader.logprobs already applies log_softmax. The local vote selects
+        # a second column in the same distribution, even when the action is SKIP.
+        history = [targets[row["id"]] for row in rows]
+        local = [local_targets.get(row["id"]) for row in rows]
+        columns = [(gold, gold if rival is None else rival)
+                   for gold, rival in zip(history, local, strict=True)]
+        selected = logp.gather(1, torch.tensor(columns, device=logp.device)).tolist()
+        scores = []
+        for label, (log_h, log_l) in zip(local, selected, strict=True):
+            # Gathering the history column twice gives zero margin for a missing vote.
+            penalty = contrast_lambda * max(0.0, log_l - log_h)
+            reward = log_h - penalty
+            if not all(map(isfinite, (log_h, log_l, reward))):
+                raise ValueError("Nonfinite Reader reward")
+            scores.append(dict(logp=log_h, local_logp=None if label is None else log_l,
+                               penalty=penalty, reward=reward))
         for view in self.views:
-            view["logp"] = scores[view["reader_input"]]
+            view.update(scores[view["reader_input"]])
 
 
 class _Reward:
-    def __init__(self, reader, index, targets: dict[str, int], audit_path: Path):
+    def __init__(self, reader, index, targets: dict[str, int], audit_path: Path, *,
+                 local_targets: dict[str, int | None] | None = None, contrast_lambda: float = 1.0):
         if any(type(y) is not int or not 0 <= y < 28 for y in targets.values()):
             raise ValueError("Training targets must be integer class IDs in [0, 28)")
+        self.local_targets = dict(local_targets or {})
+        if not self.local_targets.keys() <= targets.keys():
+            raise ValueError("Local votes must belong to training questions")
+        if any(y is not None and (type(y) is not int or not 0 <= y < 28)
+               for y in self.local_targets.values()):
+            raise ValueError("Local votes must be integer class IDs in [0, 28) or None")
+        if not isfinite(contrast_lambda) or contrast_lambda < 0:
+            raise ValueError("contrast_lambda must be finite and nonnegative")
+        self.contrast_lambda = contrast_lambda
         self.reader = reader.freeze()
         self.index = index
         self.targets = dict(targets)
@@ -64,8 +86,8 @@ class _Reward:
         self.calls += 1
         with self.audit_path.open("a", encoding="utf-8") as log:
             for group in groups:
-                print(json.dumps(dict(batch=self.calls, **group), ensure_ascii=False, allow_nan=False),
-                      file=log)
+                record = dict(batch=self.calls, contrast_lambda=self.contrast_lambda, **group)
+                print(json.dumps(record, ensure_ascii=False, allow_nan=False), file=log)
         return [g["rewards"] for g in groups]
 
 
@@ -80,9 +102,9 @@ class RetrievalReward(_Reward):
                 raise ValueError(f"Expected a training question and nonempty action group: {uid}")
             candidates = [batch.add(row, self.index.search(row, query)) for query in queries]
             groups.append(dict(id=uid, queries=queries, candidates=candidates))
-        batch.score(self.reader, self.targets)
+        batch.score(self.reader, self.targets, self.local_targets, self.contrast_lambda)
         for group in groups:
-            group["rewards"] = [c["logp"] for c in group["candidates"]]
+            group["rewards"] = [c["reward"] for c in group["candidates"]]
         return self._record(groups)
 
 
@@ -90,7 +112,8 @@ class WriterReward(_Reward):
     """Replace one SFT summary at a time and compare against omitting that scene."""
 
     def __init__(self, reader, index, targets: dict[str, int], audit_path: Path, *,
-                 pairs: dict[str, list[dict]], queries: dict[str, dict], train_episodes: set[str]):
+                 pairs: dict[str, list[dict]], queries: dict[str, dict], train_episodes: set[str],
+                 local_targets: dict[str, int | None] | None = None, contrast_lambda: float = 1.0):
         if not queries.keys() <= targets.keys():
             raise ValueError("Cached queries must belong to training questions")
         for sid, future in pairs.items():
@@ -103,7 +126,8 @@ class WriterReward(_Reward):
                 if (row["id"] not in queries or row["episode"] not in train_episodes
                         or row["order"] <= scene["order"]):
                     raise ValueError(f"Expected a later training question with cached query: {sid}, {row['id']}")
-        super().__init__(reader, index, targets, audit_path)
+        super().__init__(reader, index, targets, audit_path, local_targets=local_targets,
+                         contrast_lambda=contrast_lambda)
         self.pairs = deepcopy(pairs)
         self.queries = deepcopy(queries)
 
@@ -126,11 +150,12 @@ class WriterReward(_Reward):
                 questions.append(dict(id=row["id"], query=query, skip=views["SKIP"],
                                       candidates=[views[text] for text in summaries]))
             groups.append(dict(scene_id=sid, summaries=summaries, questions=questions))
-        batch.score(self.reader, self.targets)
+        batch.score(self.reader, self.targets, self.local_targets, self.contrast_lambda)
         for group in groups:
             questions = group["questions"]
             for q in questions:
                 q["delta_logp"] = [c["logp"] - q["skip"]["logp"] for c in q["candidates"]]
+                q["delta_reward"] = [c["reward"] - q["skip"]["reward"] for c in q["candidates"]]
             group["rewards"] = [fsum(column) / len(questions)
-                                for column in zip(*(q["delta_logp"] for q in questions), strict=True)]
+                                for column in zip(*(q["delta_reward"] for q in questions), strict=True)]
         return self._record(groups)

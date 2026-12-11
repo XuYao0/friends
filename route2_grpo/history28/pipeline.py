@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import importlib.metadata
+import math
 from pathlib import Path
 import time
 
@@ -16,7 +17,7 @@ DEFAULT_BATCH = dict(micro=2, generate_batch=8, train_tokens=8192, generate_toke
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("check", "bench", "train", "evaluate", "report", "all"))
+    p.add_argument("action", choices=("check", "bench", "train", "evaluate", "report", "compare", "all"))
     p.add_argument("--experiment", type=Path, required=True)
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
@@ -26,12 +27,27 @@ def arguments():
     p.add_argument("--retriever-tokens", type=int, default=384)
     p.add_argument("--epochs", type=int, default=2, help="Epochs per supervised adapter")
     p.add_argument("--steps", type=int, default=64, help="Rollout batches per GRPO stage")
+    p.add_argument("--contrast-lambda", "--lambda", type=float, default=1.0,
+                   help="Nonnegative emotion contrast penalty. 0 = plain GRPO, 1 = main method")
     args = p.parse_args()
     if args.through and args.action != "train":
         p.error("--through applies only to train")
     if min(args.epochs, args.steps, args.writer_tokens, args.retriever_tokens) < 1:
         p.error("Expected positive training and generation limits")
+    if not math.isfinite(args.contrast_lambda) or args.contrast_lambda < 0:
+        p.error("--contrast-lambda must be finite and nonnegative")
     return args
+
+
+def reward_dir(root, strength):
+    # Round-trip arbitrary floats without letting two coefficients share a run.
+    suffix = "0" if strength == 0 else "1" if strength == 1 else repr(float(strength))
+    return root / f"lambda-{suffix}"
+
+
+def reward_config(root, strength):
+    return dict(contrast_lambda=strength, inputs=sha(root / "inputs.json"),
+                sft={stage: sha(root / stage / "complete.json") for stage in STAGES[:3]})
 
 
 def fingerprints(folder):
@@ -63,8 +79,9 @@ class Pipeline:
         from transformers import AutoTokenizer, set_seed
 
         self.args, self.teachers = args, teachers
-        self.data, self.out = args.experiment / "data", args.out / "formal"
-        self.labels, self.scenes, self.train, self.targets = training_data(self.data)
+        self.data, self.root = args.experiment / "data", args.out / "formal"
+        self.out = reward_dir(self.root, args.contrast_lambda)
+        self.labels, self.scenes, self.train, self.targets, self.local_targets = training_data(self.data)
         self.ngpu = args.gpus or min(torch.cuda.device_count(), 2)
         if not self.ngpu or self.ngpu > torch.cuda.device_count():
             raise RuntimeError("Expected one or two visible CUDA devices")
@@ -92,6 +109,7 @@ class Pipeline:
             code={p.name: sha(p) for p in sorted(Path(__file__).parent.glob("*.py"))},
             seed=42, limits=self.limits, epochs=args.epochs, steps=args.steps,
             adapters=dict(rank=16, alpha=32, dropout=0), audit=audit,
+            writer_pair_source="059 training actions", thinking=False,
         )
         self.config = DEFAULT_BATCH.copy()
         probe = args.out / "benchmark.json"
@@ -103,8 +121,15 @@ class Pipeline:
         self.batch = self.config["generate_batch"]
         self.budget = self.config["generate_tokens"]
         if args.action != "bench":
-            bind(self.out / "inputs.json", dict(self.inputs, batch=self.config))
-        print("058", self.ngpu, "GPU(s)", self.config, audit, flush=True)
+            bind(self.root / "inputs.json", dict(self.inputs, batch=self.config))
+        print("058", self.ngpu, "GPU(s)", self.config, audit, "lambda", args.contrast_lambda,
+              flush=True)
+
+    def stage_dir(self, stage):
+        return (self.root if stage.endswith("_sft") else self.out) / stage
+
+    def cache_dir(self, name):
+        return (self.root if "_sft_" in name else self.out) / "cache" / name
 
     def make(self, source=None, train=True, device="cuda:0"):
         import torch
@@ -131,7 +156,7 @@ class Pipeline:
     def reader(self, frozen=False, device="cuda:0"):
         from .reader import Reader
 
-        source = self.out / "reader_sft" / "adapter" if frozen else None
+        source = self.stage_dir("reader_sft") / "adapter" if frozen else None
         model = self.make(source, train=not frozen, device=device)
         reader = Reader(model, self.tok, self.labels, batch=self.batch, token_budget=self.budget,
                         head_path=source / "head.safetensors" if frozen else None)
@@ -144,8 +169,8 @@ class Pipeline:
         from .generation import decode, generate
 
         role = stage.split("_")[0]
-        folder = self.out / "cache" / f"{stage}_{split}"
-        bind(folder / "source.json", dict(stage=sha(self.out / stage / "complete.json"),
+        folder = self.cache_dir(f"{stage}_{split}")
+        bind(folder / "source.json", dict(stage=sha(self.stage_dir(stage) / "complete.json"),
                                           ids=[r["id"] for r in source]))
         marker = folder / "complete.json"
         if marker.exists() and load(marker) != fingerprints(folder):
@@ -167,7 +192,7 @@ class Pipeline:
                 else:
                     if not models:
                         for i in range(self.ngpu):
-                            models.append(self.make(self.out / stage / "adapter", train=False,
+                            models.append(self.make(self.stage_dir(stage) / "adapter", train=False,
                                                     device=f"cuda:{i}"))
                     prompts = [prompt_ids(self.tok, role, r) for r in chunk]
                     order = sorted(range(len(chunk)), key=lambda i: len(prompts[i]))
@@ -217,28 +242,32 @@ class Pipeline:
                               epochs=self.args.epochs, **training)
             return
         index = Index(self.scenes, self.bank("sft")[0])
+        if stage in ("reader_sft", "writer_grpo"):
+            teacher_queries = {uid: parse_query(r["final"]) for uid, r in self.teachers["retriever"].items()}
         if stage == "reader_sft":
-            queries = {uid: parse_query(r["final"]) for uid, r in self.teachers["retriever"].items()}
             set_seed(42)
-            supervise_reader(self.reader(), self.train, self.targets, queries, index, dest,
+            supervise_reader(self.reader(), self.train, self.targets, teacher_queries, index, dest,
                              epochs=self.args.epochs, **training)
             return
         audit = dest / "credit.jsonl"
+        scoring = dict(local_targets=self.local_targets, contrast_lambda=self.args.contrast_lambda)
         if stage == "writer_grpo":
+            # Pin the question pool before using this arm's optimized Retriever.
+            # Otherwise a change in lambda also changes which scenes the Writer trains on.
+            pairs = future_groups(self.scenes, self.train, teacher_queries, limit=2, seed=42)
+            if not pairs:
+                raise ValueError("No Writer training pairs from 059 actions")
+            save(dest / "pairs.json", {sid: [q["id"] for q in qs] for sid, qs in pairs.items()})
             records = self.materialize("retriever_grpo", "train", self.train)
             queries = {uid: r["query"] for uid, r in records.items()}
-            pairs = future_groups(self.scenes, self.train, queries, limit=2, seed=42)
-            if not pairs:
-                raise ValueError("Frozen Retriever found no training pairs. Inspect cached queries.")
-            save(dest / "pairs.json", {sid: [q["id"] for q in qs] for sid, qs in pairs.items()})
             items = [s for s in self.scenes if s["id"] in pairs]
             reward = WriterReward(self.reader(True, self.scorer), index, self.targets, audit,
                                   pairs=pairs, queries=queries,
-                                  train_episodes={r["episode"] for r in self.train})
+                                  train_episodes={r["episode"] for r in self.train}, **scoring)
         else:
             items = self.train
-            reward = RetrievalReward(self.reader(True, self.scorer), index, self.targets, audit)
-        source = self.out / f"{role}_sft" / "adapter"
+            reward = RetrievalReward(self.reader(True, self.scorer), index, self.targets, audit, **scoring)
+        source = self.stage_dir(f"{role}_sft") / "adapter"
         actor = self.make(source)
         ref = self.make(source, train=False, device=self.scorer)
         set_seed(42)
@@ -246,9 +275,13 @@ class Pipeline:
                      batch=self.batch, generate_budget=self.budget, steps=self.args.steps, **training)
 
     def stages(self, *, train):
-        chain = sha(self.out / "inputs.json")
+        chain = sha(self.root / "inputs.json")
         for stage in STAGES:
-            dest = self.out / stage
+            if stage == "retriever_grpo":
+                config = self.out / "reward.json"
+                bind(config, reward_config(self.root, self.args.contrast_lambda))
+                chain = sha(config)
+            dest = self.stage_dir(stage)
             marker = dest / "complete.json"
             caches = []
             if stage in ("reader_sft", "retriever_grpo", "writer_grpo"):
@@ -257,7 +290,7 @@ class Pipeline:
                 caches.append("retriever_grpo_train")
 
             def dependencies():
-                return {name: sha(self.out / "cache" / name / "complete.json") for name in caches}
+                return {name: sha(self.cache_dir(name) / "complete.json") for name in caches}
 
             if marker.exists():
                 record = load(marker)
@@ -297,16 +330,35 @@ class Pipeline:
         caches = ("writer_sft_scenes", "writer_grpo_scenes", "retriever_sft_test", "retriever_grpo_test")
         bind(self.out / "predictions" / "source.json",
              dict(stages=sha(self.out / STAGES[-1] / "complete.json"),
-                  cache={name: sha(self.out / "cache" / name / "complete.json") for name in caches}))
+                  cache={name: sha(self.cache_dir(name) / "complete.json") for name in caches}))
         save(self.out / "writer_tokens.json", stats)
         evaluate(out=self.out, test=test, scenes=self.scenes, reader=self.reader(True),
                  banks=banks, queries=queries, batch=self.batch)
 
 
+def prediction_dir(root, strength):
+    """Check reward and training provenance without needing the archived weights."""
+    out = reward_dir(root, strength)
+    if load(out / "reward.json") != reward_config(root, strength):
+        raise ValueError(f"Wrong coefficient, inputs or SFT checkpoints in {out}")
+    parent = sha(out / "reward.json")
+    for stage in STAGES[3:]:
+        path = out / stage / "complete.json"
+        record = load(path)
+        if record["parent"] != parent:
+            raise ValueError(f"Wrong upstream stage in {path}")
+        if stage == "writer_grpo" and sha(out / stage / "pairs.json") != record["files"]["pairs.json"]:
+            raise ValueError(f"Writer pairs changed in {out}")
+        parent = sha(path)
+    if load(out / "predictions" / "source.json")["stages"] != parent:
+        raise ValueError(f"Predictions from another run in {out}")
+    return out
+
+
 def main():
     args = arguments()
     data = args.experiment / "data"
-    if args.action != "report":
+    if args.action not in ("report", "compare"):
         files, teachers = verify_inputs(data)
         if args.action == "check":
             training_data(data)
@@ -320,13 +372,23 @@ def main():
         pipe.stages(train=args.action in ("train", "all"))
         if args.action in ("evaluate", "all"):
             pipe.predict()
-    if args.action in ("report", "all"):
-        from .evaluation import report
+    if args.action in ("report", "all", "compare"):
+        from .evaluation import compare_rewards, report
+        root = args.out / "formal"
+        if sha(data / "manifest.json") != load(root / "inputs.json")["data"]["manifest.json"]:
+            raise ValueError("Scoring inventory differs from the training run")
         frozen = load(data / "manifest.json")["output_sha256"]
         for name in ("test.jsonl", "test_labels.jsonl", "labels.json"):
             if sha(data / name) != frozen[name]:
                 raise ValueError(f"Changed scoring file: {name}")
-        report(data, args.out / "formal")
+        if args.action == "compare":
+            plain, contrast = (prediction_dir(root, lam) for lam in (0.0, 1.0))
+            if sha(plain / "writer_grpo/pairs.json") != sha(contrast / "writer_grpo/pairs.json"):
+                raise ValueError("Reward ablation requires identical Writer training pairs")
+            compare_rewards(data, plain, contrast, root)
+            print("HISTORY28_COMPARISON_OK")
+            return
+        report(data, prediction_dir(root, args.contrast_lambda), contrast_lambda=args.contrast_lambda)
         print("HISTORY28_REPORT_OK")
 
 

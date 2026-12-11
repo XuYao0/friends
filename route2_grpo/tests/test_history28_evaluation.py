@@ -6,7 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from route2_grpo.history28.evaluation import evaluate, report
+from route2_grpo.history28.evaluation import compare_rewards, evaluate, report
 
 
 class FakeReader:
@@ -78,6 +78,7 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(row["retriever_input_tokens"], 0)
         self.assertEqual(self.read("A")[0]["retriever_input_tokens"], 7)
         self.assertEqual(self.read("D")[0]["retriever_input_tokens"], 8)
+        self.assertEqual(self.reader.calls[:2], [("u0", ()), ("u3", ())])
         self.assertEqual(self.reader.calls.count(("u0", ())), 1)
         self.assertEqual(len(set(self.reader.calls)), len(self.reader.calls))
 
@@ -98,6 +99,11 @@ class EvaluationTests(unittest.TestCase):
         (self.out / "writer_grpo" / "updates.json").write_text(json.dumps(stats))
         result = report(self.out, self.out, draws=10)
         self.assertEqual(result, json.loads((self.out / "summary.json").read_text()))
+        self.assertEqual(result["contrast_lambda"], 1.0)
+        grouped = result["by_local_change"]
+        self.assertEqual(set(grouped), {"changed"})
+        self.assertEqual(set(grouped["changed"]["conditions"]), set(result["conditions"]))
+        self.assertEqual(grouped["changed"]["comparisons"]["Local->D"]["corrected_ids"], ["u3", "u5"])
         self.assertEqual(set(result["comparisons"]), {
             "A->B", "C->D", "A->C", "B->D", "A->D",
             "Local->Within-Episode", "Within-Episode->D", "Local->D",
@@ -117,6 +123,37 @@ class EvaluationTests(unittest.TestCase):
         self.assertIn("D（Full-History）", markdown)
         self.assertIn("D − C − B + A", markdown)
 
+    def test_compare_rewards_uses_saved_decisions_and_requires_shared_local(self):
+        self.run_eval()
+        plain = self.out / "plain"
+        (plain / "predictions").mkdir(parents=True)
+        dest = self.out / "comparison"
+
+        def save_rows(path, rows):
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+        save_rows(self.out / "test.jsonl", self.rows)
+        votes = [dict(id=r["id"], sol="L1", sol_local=local, gemini=None)
+                 for r, local in zip(self.rows, ("L1", "L0", "L1"))]
+        save_rows(self.out / "test_labels.jsonl", votes)
+        (self.out / "labels.json").write_text(json.dumps([f"L{i}" for i in range(28)]))
+        plain_local = plain / "predictions" / "Local.jsonl"
+        save_rows(plain_local, self.read("Local")[::-1])
+        save_rows(plain / "predictions" / "D.jsonl", [dict(r, condition="D") for r in self.read("B")])
+        result = compare_rewards(self.out, plain, self.out, dest)
+        self.assertEqual(result, json.loads((dest / "reward_comparison.json").read_text()))
+        self.assertIn("首选改变（1 句）", (dest / "reward_comparison.md").read_text())
+        overall = result["overall"]["comparisons"]
+        self.assertEqual(overall["plain->contrast"]["corrected_ids"], ["u3", "u5"])
+        self.assertAlmostEqual(overall["plain->contrast"]["delta_accuracy"], 2 / 3)
+        self.assertEqual(overall["Local->plain"]["net_correct"], 0)
+        self.assertEqual(overall["Local->contrast"]["net_correct"], 2)
+        self.assertEqual(result["by_local_change"]["changed"]["comparisons"]
+                         ["plain->contrast"]["corrected_ids"], ["u3"])
+        save_rows(plain_local, [dict(r, condition="Local") for r in self.read("D")])
+        with self.assertRaisesRegex(ValueError, "Local predictions differ"):
+            compare_rewards(self.out, plain, self.out, dest)
+
     def test_resume_uneven_prefixes_and_reject_mismatched_id(self):
         self.run_eval()
         self.reader.calls.clear()
@@ -129,6 +166,13 @@ class EvaluationTests(unittest.TestCase):
         self.run_eval()
         self.assertEqual(sorted(uid for uid, _ in self.reader.calls), ["u3", "u5", "u5"])
         self.assertEqual((a.read_bytes(), b.read_bytes()), (orig_a, orig_b))
+        local = self.paths / "Local.jsonl"
+        saved = local.read_bytes()
+        local.write_bytes(saved.splitlines()[0] + b"\n")
+        self.reader.calls.clear()
+        self.run_eval()
+        self.assertEqual(self.reader.calls[:2], [("u0", ()), ("u3", ())])
+        self.assertEqual(local.read_bytes(), saved)
         a.write_bytes(orig_a.replace(b"u0", b"u9", 1))
         with self.assertRaisesRegex(ValueError, "unexpected prediction ID"):
             self.run_eval()

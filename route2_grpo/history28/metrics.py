@@ -14,6 +14,7 @@ class _Gold:
     ids: list[str]
     episode: np.ndarray
     sol: np.ndarray
+    sol_local: np.ndarray  # Group membership only. Missing and abstaining votes use -1.
     gemini: np.ndarray  # -1 denotes an abstention
 
 
@@ -41,7 +42,9 @@ def _encode(rows, ids, labels, field):
     codes = []
     for uid in ids:
         row = rows[uid]
-        if field == "gemini" and field in row and row[field] is None:
+        if field == "sol_local" and row.get(field) in (None, "abstain"):
+            codes.append(-1)
+        elif field == "gemini" and field in row and row[field] is None:
             codes.append(-1)
         elif not isinstance(row.get(field), str) or row[field] not in index:
             raise ValueError(f"{uid}: missing or invalid {field} label")
@@ -70,6 +73,7 @@ def _load_gold(data: Path) -> _Gold:
         ids=ids,
         episode=np.unique(episodes, return_inverse=True)[1],
         sol=_encode(votes, ids, labels, "sol"),
+        sol_local=_encode(votes, ids, labels, "sol_local"),
         gemini=_encode(votes, ids, labels, "gemini"),
     )
 
@@ -178,14 +182,9 @@ def interaction(data, predictions, *, draws=10000, seed=42):
     }
 
 
-def compare(data: Path, baseline: list[dict], candidate: list[dict], *, draws=10000, seed=42) -> dict:
-    """Paired candidate-minus-baseline changes against Sol, resampling whole episodes."""
-    gold, estimates = _paired(data, draws, seed)
-    before = _predictions(gold, baseline)
-    after = _predictions(gold, candidate)
-    base, new = estimates(before), estimates(after)
-    corrected = (before != gold.sol) & (after == gold.sol)
-    regressed = (before == gold.sol) & (after != gold.sol)
+def _changes(gold, before, after, mask=True):
+    corrected = mask & (before != gold.sol) & (after == gold.sol)
+    regressed = mask & (before == gold.sol) & (after != gold.sol)
     changes = [
         {
             "id": gold.ids[i],
@@ -197,12 +196,6 @@ def compare(data: Path, baseline: list[dict], candidate: list[dict], *, draws=10
         for i in np.flatnonzero(corrected | regressed)
     ]
     return {
-        "n": len(gold.ids),
-        "reference": "sol",
-        "direction": "candidate minus baseline",
-        "bootstrap": {"unit": "episode", "episodes": len(np.unique(gold.episode)),
-                      "draws": draws, "seed": seed},
-        **{f"delta_{metric}": delta(base[metric], new[metric]) for metric in base},
         "corrected": int(corrected.sum()),
         "regressed": int(regressed.sum()),
         "net_correct": int(corrected.sum() - regressed.sum()),
@@ -210,6 +203,57 @@ def compare(data: Path, baseline: list[dict], candidate: list[dict], *, draws=10
         "regressed_ids": [gold.ids[i] for i in np.flatnonzero(regressed)],
         "changes": changes,
     }
+
+
+def compare(data: Path, baseline: list[dict], candidate: list[dict], *, draws=10000, seed=42) -> dict:
+    """Paired candidate-minus-baseline changes against Sol, resampling whole episodes."""
+    gold, estimates = _paired(data, draws, seed)
+    before = _predictions(gold, baseline)
+    after = _predictions(gold, candidate)
+    base, new = estimates(before), estimates(after)
+    return {
+        "n": len(gold.ids),
+        "reference": "sol",
+        "direction": "candidate minus baseline",
+        "bootstrap": {"unit": "episode", "episodes": len(np.unique(gold.episode)),
+                      "draws": draws, "seed": seed},
+        **{f"delta_{metric}": delta(base[metric], new[metric]) for metric in base},
+        **_changes(gold, before, after),
+    }
+
+
+def by_local_change(data: Path, predictions: dict[str, list[dict]], *, other_local=None) -> dict:
+    """Use Sol's two votes for grouping and its history vote for every score.
+
+    For the reward ablation, both sets of Local predictions must agree by ID.
+    """
+    gold = _load_gold(data)
+    arms = {name: _predictions(gold, rows) for name, rows in predictions.items()}
+    pairs = [("Local", name) for name in arms if name != "Local"]
+    valid = gold.sol_local >= 0
+    masks = {}
+    if other_local is not None:
+        if not np.array_equal(arms["Local"], _predictions(gold, other_local)):
+            raise ValueError("Local predictions differ between the two reward runs")
+        pairs.append(("plain", "contrast"))
+        masks["all"] = np.ones(len(gold.ids), dtype=bool)
+    masks.update(unchanged=valid & (gold.sol_local == gold.sol),
+                 changed=valid & (gold.sol_local != gold.sol), missing=~valid)
+    groups = {}
+    for group, mask in masks.items():
+        if not mask.any():
+            continue
+        scores = {name: _hard_metrics(gold.labels, gold.sol[mask], pred[mask])
+                  for name, pred in arms.items()}
+        comparisons = {}
+        for a, b in pairs:
+            comparisons[f"{a}->{b}"] = {
+                **{f"delta_{metric}": scores[b][metric] - scores[a][metric]
+                   for metric in ("weighted_f1", "accuracy", "macro_f1")},
+                **_changes(gold, arms[a], arms[b], mask),
+            }
+        groups[group] = {"n": int(mask.sum()), "conditions": scores, "comparisons": comparisons}
+    return groups
 
 
 def main():

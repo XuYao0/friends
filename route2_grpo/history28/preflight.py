@@ -5,8 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from .actions import THINKING, sft_tokens
-from .supplement import ROLES, load_teachers
+from .actions import sft_tokens
+from .data import INVENTORY, read_votes
+from .supervision import ROLES, load_teachers
 
 
 def load(path):
@@ -40,20 +41,26 @@ def verify_inputs(data: Path):
     for name, digest in files.items():
         if sha(data / name) != digest:
             raise ValueError(f"Input changed: {name}")
-    # Check teacher actions and required Retriever reasons before loading a tokenizer.
-    teachers, problems = {}, []
-    for role in ROLES:
-        try:
-            teachers[role] = load_teachers(data, role)
-        except (ValueError, KeyError, OSError) as exc:
-            problems.append(f"{role}: {exc}")
-            continue
-        path = data / f"{role}_reasons.jsonl"
-        if THINKING[role] and path.exists():
-            files[path.name] = sha(path)
-    if problems:
-        raise ValueError("Teacher data incomplete. See 补标.md\n" + "\n".join(problems))
-    return files, teachers
+    files["manifest.json"] = sha(data / "manifest.json")
+    return files, {role: load_teachers(data, role) for role in ROLES}
+
+
+def local_targets(data, votes, labels):
+    """Join the frozen 058 training IDs to the original ballots when needed."""
+    # The original 058 export only projected sol_local for test. Read the pinned
+    # training ballots in place, without rebuilding the split or opening test votes.
+    if not any("sol_local" in r for r in votes):
+        relative = INVENTORY / "train" / "votes.jsonl"
+        path = data.parent.parent / relative
+        if sha(path) != load(data / "manifest.json")["source_sha256"][str(relative)]:
+            raise ValueError("Training ballot checksum mismatch")
+        source = read_votes(path, labels)
+        if source.keys() != {r["id"] for r in votes} or any(
+                source[r["id"]]["sol"] != r["sol"] for r in votes):
+            raise ValueError("Training ballot IDs or Sol history labels differ from 058")
+        votes = source.values()
+    return {r["id"]: None if r.get("sol_local") in (None, "abstain")
+            else labels.index(r["sol_local"]) for r in votes}
 
 
 def training_data(data):
@@ -69,11 +76,11 @@ def training_data(data):
             or len({r["episode"] for r in train}) != 181
             or targets.keys() != {r["id"] for r in train}):
         raise ValueError("Unexpected scene order, training split or supervision")
-    return labels, scenes, train, targets
+    return labels, scenes, train, targets, local_targets(data, votes, labels)
 
 
 def encode_teachers(tok, teachers, scenes, train, limits, context):
-    """The token-level boundary and reason round trip are checked on every SFT example."""
+    """Check that only final action tokens and one EOS are supervised."""
     from .generation import Turn
 
     examples, audit = {}, {}
@@ -82,7 +89,7 @@ def encode_teachers(tok, teachers, scenes, train, limits, context):
         turns = []
         for uid, target in teachers[role].items():
             try:
-                prompt, response = sft_tokens(tok, role, by_id[uid], target["reason"], target["final"])
+                prompt, response = sft_tokens(tok, role, by_id[uid], target["final"])
             except (ValueError, KeyError) as exc:
                 raise ValueError(f"{role} {uid}: {exc}") from exc
             if len(prompt) + max(len(response), limits[role]) > context:
@@ -91,8 +98,7 @@ def encode_teachers(tok, teachers, scenes, train, limits, context):
                 raise ValueError(f"{uid}: teacher requires {len(response)} tokens; raise --{role}-tokens")
             turns.append(Turn(prompt, response))
         examples[role] = turns
-        audit[role] = dict(rows=len(turns), thinking=THINKING[role],
-                           supervised_reasons=len(turns) if THINKING[role] else 0,
+        audit[role] = dict(rows=len(turns), thinking=False, supervised_reasons=0,
                            max_prompt=max(len(t.prompt) for t in turns),
                            max_response=max(len(t.response) for t in turns))
     return examples, audit

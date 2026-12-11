@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from route2_grpo.history28.data import check_inputs, read_votes, reconstruct
+from route2_grpo.history28.data import check_inputs, local_primary, read_votes, reconstruct
+from route2_grpo.history28.preflight import local_targets
 
 
 class HistoryDataTest(unittest.TestCase):
@@ -35,10 +36,11 @@ class HistoryDataTest(unittest.TestCase):
                 "history": {"sol": {"primary": "joy"}, "gemini": {"primary": "abstain"}},
             }
             path.write_text(json.dumps(vote) + "\n")
-            self.assertEqual(read_votes(path, ["joy"]), {"u": {"id": "u", "sol": "joy", "gemini": None}})
+            self.assertEqual(read_votes(path, ["joy", "anger"]),
+                             {"u": {"id": "u", "sol": "joy", "sol_local": "anger", "gemini": None}})
             path.write_text((json.dumps(vote) + "\n") * 2)
             with self.assertRaisesRegex(ValueError, "Duplicate ID"):
-                read_votes(path, ["joy"])
+                read_votes(path, ["joy", "anger"])
             old = {"id": "u", "input": {"target": "MNCA: Hi.", "preceding_lines": ["PHOE: Hey!"]}}
             path.write_text(json.dumps(old) + "\n")
             row = {"id": "u", "target": "CLARA: Hi.", "context": ["TESS: Hey!"]}
@@ -46,3 +48,34 @@ class HistoryDataTest(unittest.TestCase):
             row["context"].append("Extra line")
             with self.assertRaisesRegex(ValueError, "context difference"):
                 check_inputs(path, [row])
+
+    def test_missing_or_abstaining_sol_local_never_uses_gemini(self):
+        labels = ["joy", "anger"]
+        for sol in (None, {}, {"primary": "abstain"}, {"primary": None}):
+            row = {"id": "u", "local": {"sol": sol, "gemini": {"primary": "anger"}}}
+            self.assertIsNone(local_primary(row, labels))
+        self.assertIsNone(local_primary({"id": "u"}, labels))
+        self.assertEqual(local_targets(None, [{"id": "a", "sol_local": "joy"},
+                                              {"id": "b", "sol_local": None},
+                                              {"id": "c", "sol_local": "abstain"}], labels),
+                         {"a": 0, "b": None, "c": None})
+
+    def test_original_inventory_join_uses_id_and_checks_history(self):
+        from hashlib import sha256
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "058" / "data"
+            data.mkdir(parents=True)
+            rel = Path("Friends_history_051_057/train/votes.jsonl")
+            (root / rel).parent.mkdir(parents=True)
+            ballots = [{"id": uid, "local": {"sol": {"primary": label}},
+                        "history": {"sol": {"primary": "joy"}, "gemini": {"primary": "anger"}}}
+                       for uid, label in [("b", "abstain"), ("a", "anger")]]
+            raw = "".join(json.dumps(row) + "\n" for row in ballots).encode()
+            (root / rel).write_bytes(raw)
+            (data / "manifest.json").write_text(json.dumps({"source_sha256": {str(rel): sha256(raw).hexdigest()}}))
+            votes = [{"id": "a", "sol": "joy"}, {"id": "b", "sol": "joy"}]
+            self.assertEqual(local_targets(data, votes, ["joy", "anger"]), {"a": 1, "b": None})
+            votes[0]["sol"] = "anger"
+            with self.assertRaisesRegex(ValueError, "history labels"):
+                local_targets(data, votes, ["joy", "anger"])
