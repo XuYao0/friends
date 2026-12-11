@@ -6,6 +6,8 @@
 
 Qwen2.5-7B 七分类头的训练命令和数据说明见[最近三个场景与人物卡的 fold 0 消融](docs/recent_scene_fold0.md)。
 
+Friends 28 类长历史实验使用独立的 [Qwen3 训练和评测代码](route2_grpo/history28/pipeline.py)。在 `gp/experiment/058_Friends记忆写入召回与情绪识别` 中运行 `bash run.sh all`。同目录 README 收录单卡离线安装、数据口径和分阶段命令。
+
 用 Astra 检索词训练的原版 Fold 0 分类头去掉全部记忆后，可从学校服务器的 `friends` 目录运行 `python -m route2_grpo.evaluation.astra_fold0_no_memory --bundle-dir "$BASE/bundle" --model-dir "$BASE/models/Qwen2.5-7B-Instruct"`。结果保存在持久盘的 `experiment/030_Astra检索词分类头_fold0_去除全部记忆/runs/fold0/`。
 
 ## 先跑一个不花 API 费用的例子
