@@ -11,6 +11,7 @@ import time
 
 from .preflight import (encode_teachers, load, load_reader_aux, reward_folds, save, sha,
                         training_data, verify_inputs)
+from .references import load_references
 
 STAGES = ("writer_sft", "retriever_sft", "reader_sft", "retriever_grpo", "writer_grpo")
 DEFAULT_BATCH = dict(micro=2, generate_batch=8, train_tokens=8192, generate_tokens=16384)
@@ -18,7 +19,7 @@ DEFAULT_BATCH = dict(micro=2, generate_batch=8, train_tokens=8192, generate_toke
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("check", "bench", "train", "report", "compare", "all"),
+    p.add_argument("action", choices=("check", "bench", "train", "train-readers", "report", "compare", "all"),
                    help="all trains the five stages; report and compare read archived formal predictions")
     p.add_argument("--experiment", type=Path, required=True)
     p.add_argument("--model", type=Path, required=True)
@@ -85,6 +86,8 @@ class Pipeline:
         self.out = reward_dir(self.root, args.contrast_lambda)
         self.labels, self.scenes, self.train, self.targets, self.local_targets = training_data(self.data)
         self.reader_aux, self.aux_targets = load_reader_aux(self.data, self.labels, self.train)
+        self.reference_cards, reference_sources = load_references(
+            self.data, self.scenes, self.train, self.reader_aux)
         self.fold_by_id = reward_folds(self.train)
         self.ngpu = args.gpus or min(torch.cuda.device_count(), 2)
         if not self.ngpu or self.ngpu > torch.cuda.device_count():
@@ -115,7 +118,7 @@ class Pipeline:
             adapters=dict(rank=16, alpha=32, dropout=0), audit=audit,
             writer_pair_source="059 training actions", thinking=False,
             reader_held_out_fold=self.fold_by_id,
-            reader_auxiliary="original 339 with greedy SFT Retriever queries",
+            reader_memory=dict(type="reference_scenes", sources=reference_sources),
         )
         self.config = DEFAULT_BATCH.copy()
         probe = args.out / "reward-training-benchmark.json"
@@ -252,15 +255,14 @@ class Pipeline:
             supervise_actions(self.make(), self.tok, self.examples[role], dest, role=role,
                               epochs=self.args.epochs, **training)
             return
-        index = Index(self.scenes, self.bank("sft")[0])
-        if stage in ("reader_sft", "writer_grpo"):
-            teacher_queries = {uid: parse_query(r["final"]) for uid, r in self.teachers["retriever"].items()}
         if stage == "reader_sft":
-            self.train_readers(index, teacher_queries, dest)
+            self.train_readers(dest)
             return
+        index = Index(self.scenes, self.bank("sft")[0])
         audit = dest / "credit.jsonl"
         scoring = dict(local_targets=self.local_targets, contrast_lambda=self.args.contrast_lambda)
         if stage == "writer_grpo":
+            teacher_queries = {uid: parse_query(r["final"]) for uid, r in self.teachers["retriever"].items()}
             # Pin the question pool before using this arm's optimized Retriever.
             # Otherwise a change in lambda also changes which scenes the Writer trains on.
             pairs = future_groups(self.scenes, self.train, teacher_queries, limit=2, seed=42)
@@ -283,17 +285,11 @@ class Pipeline:
         train_policy(role, actor, ref, self.tok, items, reward, dest, limit=self.limits[role],
                      batch=self.batch, generate_budget=self.budget, steps=self.args.steps, **training)
 
-    def train_readers(self, index, teacher_queries, dest):
+    def train_readers(self, dest):
         from transformers import set_seed
         from .training import supervise_reader
 
-        # 059 covers only policy questions. The 339 auxiliary rows get actual
-        # memory from the cold-start Retriever without exposing their labels.
-        auxiliary = self.materialize("retriever_sft", "reader_aux", self.reader_aux)
-        queries = teacher_queries | {uid: row["query"] for uid, row in auxiliary.items()}
         targets = self.targets | self.aux_targets
-        cache_hashes = {name: sha(self.cache_dir(name) / "complete.json")
-                        for name in ("retriever_sft_reader_aux", "writer_sft_scenes")}
         for fold in "ABC":
             folder = dest / fold
             folder.mkdir(exist_ok=True)
@@ -301,7 +297,7 @@ class Pipeline:
             fit = [r for r in self.train if self.fold_by_id[r["id"]] != fold] + self.reader_aux
             split = dict(held_out_fold=fold, fit_ids=[r["id"] for r in fit],
                          score_ids=[r["id"] for r in self.train if self.fold_by_id[r["id"]] == fold])
-            settings = dict(inputs=sha(self.root / "inputs.json"), caches=cache_hashes, split=split)
+            settings = dict(inputs=sha(self.root / "inputs.json"), split=split)
             if marker.exists():
                 if load(marker) != dict(settings=settings, files=fingerprints(folder)):
                     raise ValueError(f"Changed Reader {fold} inputs or checkpoint in {folder}")
@@ -310,7 +306,7 @@ class Pipeline:
                   flush=True)
             set_seed(42)
             fit_targets = {uid: targets[uid] for uid in split["fit_ids"]}
-            supervise_reader(self.reader(), fit, fit_targets, queries, index, folder,
+            supervise_reader(self.reader(), fit, fit_targets, self.reference_cards, folder,
                              epochs=self.args.epochs, micro=self.config["micro"],
                              budget=self.config["train_tokens"])
             require_adapter(folder, reader=True)
@@ -318,8 +314,13 @@ class Pipeline:
             release()
 
     def stages(self):
-        chain = sha(self.root / "inputs.json")
-        for stage in STAGES:
+        inputs_hash = sha(self.root / "inputs.json")
+        chain = inputs_hash
+        stages = ("reader_sft",) if self.args.action == "train-readers" else STAGES
+        for stage in stages:
+            if stage == "reader_sft":
+                # The reference memories are part of the inputs, independent of the policies.
+                chain = inputs_hash
             if stage == "retriever_grpo":
                 config = self.out / "reward.json"
                 bind(config, reward_config(self.root, self.args.contrast_lambda))
@@ -327,10 +328,8 @@ class Pipeline:
             dest = self.stage_dir(stage)
             marker = dest / "complete.json"
             caches = []
-            if stage in ("reader_sft", "retriever_grpo", "writer_grpo"):
+            if stage in ("retriever_grpo", "writer_grpo"):
                 caches.append("writer_sft_scenes")
-            if stage == "reader_sft":
-                caches.append("retriever_sft_reader_aux")
             if stage == "writer_grpo":
                 caches.append("retriever_grpo_train")
 
@@ -394,8 +393,9 @@ def main():
     if args.action not in ("report", "compare"):
         files, teachers = verify_inputs(data)
         if args.action == "check":
-            labels, _, train, _, _ = training_data(data)
-            load_reader_aux(data, labels, train)
+            labels, scenes, train, _, _ = training_data(data)
+            aux, _ = load_reader_aux(data, labels, train)
+            load_references(data, scenes, train, aux)
             reward_folds(train)
             print("HISTORY28_DATA_OK")
             return

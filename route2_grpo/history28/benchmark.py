@@ -9,7 +9,6 @@ import torch.nn.functional as F
 
 from .generation import action_batch, batches, decode, generate
 from .policy import action_logps
-from .retrieval import Index, parse_query
 
 
 _GIB = 2**30
@@ -29,13 +28,9 @@ def _sample(lengths, count):
 
 
 def _reader_inputs(pipe, reader):
-    summaries = pipe.teachers["writer"]
-    index = Index(pipe.scenes, {s["id"]: summaries[s["id"]]["final"] if s["id"] in summaries
-                                else "SKIP" for s in pipe.scenes})
     cards, lengths = [], []
     for row in pipe.train:
-        query = parse_query(pipe.teachers["retriever"][row["id"]]["final"])
-        cards.append(index.search(row, query))
+        cards.append(pipe.reference_cards[row["id"]])
         lengths.append(len(reader.encode(row, cards[-1])))
     return cards, lengths
 

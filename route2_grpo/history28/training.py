@@ -96,14 +96,13 @@ def supervise_actions(model, tok, examples, out, *, role, epochs, micro, budget,
     model.save_pretrained(out / "adapter", safe_serialization=True, save_embedding_layers=False)
 
 
-def supervise_reader(reader, train, targets, queries, index, out, *, epochs, micro, budget, effective=16):
-    """Fit one Reader on its assigned questions and their actual SFT Writer memory hits."""
+def supervise_reader(reader, train, targets, cards, out, *, epochs, micro, budget, effective=16):
+    """Fit one Reader on the earlier scene accounts used for emotion annotation."""
     update = Updates(reader.model, out, 1e-4, reader.head)
-    cards = {r["id"]: index.search(r, queries[r["id"]]) for r in train}
-    with (out / "retrieval.jsonl").open("w", encoding="utf-8") as stream:
+    with (out / "reference_inputs.jsonl").open("w", encoding="utf-8") as stream:
         for r in train:
             uid = r["id"]
-            dump(stream, dict(id=uid, query=queries[uid], retrieved=[c["id"] for c in cards[uid]]))
+            dump(stream, dict(id=uid, source_ids=[c["id"] for c in cards[uid]]))
     for group in schedule(train, effective, epochs=epochs):
         memories = [cards[r["id"]] for r in group]
         lengths = [len(reader.encode(r, m)) for r, m in zip(group, memories, strict=True)]
