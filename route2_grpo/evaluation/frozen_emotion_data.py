@@ -76,6 +76,49 @@ def _classification(pairs, labels):
     }
 
 
+def _soft_metrics(rows):
+    """Each utterance has equal weight. Positive reductions favor reference memory."""
+    result = {
+        "n": len(rows),
+        "mean_cross_entropy": {
+            arm: fmean(row[arm] for row in rows) if rows else None for arm in CONDITIONS
+        },
+    }
+    for baseline in ("random", "local"):
+        reductions = [row[baseline] - row["reference"] for row in rows]
+        wins = sum(d > 0 for d in reductions)
+        result[f"reference_vs_{baseline}"] = {
+            "mean_ce_reduction": fmean(reductions) if rows else None,
+            "wins": wins,
+            "ties": reductions.count(0),
+            "losses": sum(d < 0 for d in reductions),
+            "win_rate": wins / len(rows) if rows else None,
+        }
+    return result
+
+
+def _soft_history(items, predictions, label_ids):
+    groups = {"all": [], "both_history_votes": [], "shift_0": [], "shift_50": [], "shift_100": []}
+    for item in items:
+        gold = item["gold"]
+        history = [label_ids[y] for y in gold["history"].values() if y != "abstain"]
+        if not history:
+            continue
+        # The mean negative log probability of the individual votes is exactly
+        # cross-entropy against their normalized histogram, including duplicate votes.
+        scores = predictions[item["id"]]
+        ce = {arm: -fmean(scores[arm][i] for i in history) for arm in CONDITIONS}
+        groups["all"].append(ce)
+        if len(history) == 2:
+            groups["both_history_votes"].append(ce)
+            local = [label_ids[y] for y in gold["local"].values() if y != "abstain"]
+            if len(local) == 2:
+                # Two judges swapping their votes leave the distribution unchanged.
+                moved = sum((Counter(history) - Counter(local)).values())
+                groups[f"shift_{50 * moved}"].append(ce)
+    return {name: _soft_metrics(rows) for name, rows in groups.items()}
+
+
 def _paired(items, predictions, top1, label_ids):
     deltas, local_deltas, margin_deltas = [], [], []
     helped = harmed = 0
@@ -159,6 +202,7 @@ def summarize(items, predictions, labels):
     subsets = {"all": valid, "sol_changed": changed,
                "sol_changed_history_agreed": [item for item in changed if item["id"] in agreed_ids]}
     return {
+        "soft_history": _soft_history(items, predictions, label_ids),
         "classification": classification,
         "paired_history_sol": {
             name: _paired(scope, predictions, top1, label_ids) for name, scope in subsets.items()

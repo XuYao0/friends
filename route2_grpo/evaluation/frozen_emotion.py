@@ -107,40 +107,7 @@ def store(path, value):
     tmp.replace(path)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8060")
-    parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--workers", type=int, default=4)
-    args = parser.parse_args()
-    from urllib.parse import urlsplit
-    if urlsplit(args.url).hostname not in {"127.0.0.1", "localhost", "::1"}:
-        parser.error("--url must point to the local inference server")
-    labels_file = args.data.parent / "summary.json"
-    labels = json.loads(labels_file.read_text())["labels"]
-    items = load_items(args.data)
-    if len(labels) != len(CODES) or len(set(labels)) != len(CODES) or len(items) != 339:
-        raise ValueError("Expected the frozen 339-utterance, 28-emotion dataset")
-    out = args.out
-    receipts = out / "items"
-    receipts.mkdir(parents=True, exist_ok=True)
-    props = call(args.url, "/props")
-    token_ids = answer_tokens(args.url, labels)
-    manifest = {"model": "Qwen4-35B-A3B", "quantization": "Q8_0",
-                "model_file": Path(props["model_path"]).name, "build": props.get("build_info"),
-                "gguf_revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
-                "labels": labels, "code_tokens": dict(zip(CODES, token_ids)), "thinking": OFF,
-                "seed": 42, "conditions": list(CONDITIONS),
-                "sha256": {p.name: sha256(p.read_bytes()).hexdigest() for p in (
-                    args.data / "inputs.jsonl", args.data / "votes.jsonl", labels_file,
-                    Path(__file__), Path(__file__).with_name("frozen_emotion_data.py"))}}
-    if manifest["model_file"] != "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf":
-        raise ValueError(f"Unexpected loaded model: {manifest['model_file']}")
-    manifest_path = out / "source.json"
-    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
-        raise ValueError("Existing results have different model, code, or data. Choose a new output directory.")
-    store(manifest_path, manifest)
+def read_saved(receipts, items):
     predictions = {}
     remaining = []
     for item in items:
@@ -153,6 +120,66 @@ def main():
         if saved["id"] != uid:
             raise ValueError(f"Wrong ID in {path}")
         predictions[uid] = {arm: saved["conditions"][arm]["logp"] for arm in CONDITIONS}
+    return predictions, remaining
+
+
+def write_report(out, items, predictions, labels):
+    report = summarize(items, predictions, labels)
+    store(out / "metrics.json", report)
+    print(json.dumps(report, indent=2), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:8060")
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--score-only", action="store_true",
+                        help="Recompute metrics from a completed run without starting a model")
+    args = parser.parse_args()
+    from urllib.parse import urlsplit
+    if urlsplit(args.url).hostname not in {"127.0.0.1", "localhost", "::1"}:
+        parser.error("--url must point to the local inference server")
+    labels_file = args.data.parent / "summary.json"
+    labels = json.loads(labels_file.read_text())["labels"]
+    items = load_items(args.data)
+    if len(labels) != len(CODES) or len(set(labels)) != len(CODES) or len(items) != 339:
+        raise ValueError("Expected the frozen 339-utterance, 28-emotion dataset")
+    out = args.out
+    receipts = out / "items"
+    manifest_path = out / "source.json"
+    data_hashes = {p.name: sha256(p.read_bytes()).hexdigest() for p in (
+        args.data / "inputs.jsonl", args.data / "votes.jsonl", labels_file)}
+    if args.score_only:
+        # Saved scores can predate this scoring code. Preserve their original provenance.
+        source = json.loads(manifest_path.read_text())
+        if source["labels"] != labels or source["conditions"] != list(CONDITIONS):
+            parser.error("Saved label order or input conditions differ from the current evaluation")
+        if any(source["sha256"].get(name) != digest for name, digest in data_hashes.items()):
+            parser.error("Saved predictions use different inputs, votes or label metadata")
+        predictions, remaining = read_saved(receipts, items)
+        if remaining:
+            parser.error(f"Missing {len(remaining)} of {len(items)} predictions in {receipts}")
+        write_report(out, items, predictions, labels)
+        return
+
+    receipts.mkdir(parents=True, exist_ok=True)
+    props = call(args.url, "/props")
+    token_ids = answer_tokens(args.url, labels)
+    manifest = {"model": "Qwen4-35B-A3B", "quantization": "Q8_0",
+                "model_file": Path(props["model_path"]).name, "build": props.get("build_info"),
+                "gguf_revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+                "labels": labels, "code_tokens": dict(zip(CODES, token_ids)), "thinking": OFF,
+                "seed": 42, "conditions": list(CONDITIONS),
+                "sha256": data_hashes | {p.name: sha256(p.read_bytes()).hexdigest() for p in (
+                    Path(__file__), Path(__file__).with_name("frozen_emotion_data.py"))}}
+    if manifest["model_file"] != "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf":
+        raise ValueError(f"Unexpected loaded model: {manifest['model_file']}")
+    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
+        raise ValueError("Existing results have different model, code, or data. Choose a new output directory.")
+    store(manifest_path, manifest)
+    predictions, remaining = read_saved(receipts, items)
     print(f"Qwen4 Q8_0: {len(predictions)}/339 completed; {len(remaining)} remaining", flush=True)
     start = monotonic()
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -169,9 +196,7 @@ def main():
             for task in tasks:
                 task.cancel()
             raise
-    report = summarize(items, predictions, labels)
-    store(out / "metrics.json", report)
-    print(json.dumps(report, indent=2), flush=True)
+    write_report(out, items, predictions, labels)
 
 
 if __name__ == "__main__":
