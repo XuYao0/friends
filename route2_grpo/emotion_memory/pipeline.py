@@ -9,8 +9,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+import traceback
 
-from ..history28.pipeline import Pipeline as Qwen3, release
+from ..history28.pipeline import Pipeline as Qwen3, release as release_cuda
 from ..history28.preflight import load, save, sha
 from ..history28.retrieval import Index
 from .dataset import GAP, SEED, inputs
@@ -20,6 +21,14 @@ STAGES = ("writer_sft", "retriever_sft", "background", "writer_grpo", "bank",
 # These two files commit all adapter and generation chunk digests from the school run.
 WRITER_058 = "7407fe09cdb7758c4dbdee0280721ddb6d75b1e126b36a74e018ffdb90e8a41e"
 BANK_058 = "144e7d33b4b3554aa2a8b29742999e19449d10040bd7a2ea3ba6ea307e003124"
+
+
+def release():
+    # Reusing a Writer adapter or a cached bank is CPU-only. The preflight
+    # process and llama-server do not initialize this process's CUDA allocator.
+    import torch
+    if torch.cuda.is_initialized():
+        release_cuda()
 
 
 def bind(folder, source):
@@ -313,9 +322,12 @@ def main():
         last = load(path) if path.exists() else {}
         active = last.get("pid") == os.getpid() and last.get("state") in ("running", "checkpoint")
         stage = last["stage"] if active else args.action
-        # Tracebacks and input text stay on CPFS. Only statistics leave this process.
+        # Record the failing line before the synchronous Git push. Keep message text on CPFS.
         stats = last["details"] if active else {}
-        progress(args, stage, "failed", error_type=type(exc).__name__, **stats)
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        where = f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
+        print(f"{type(exc).__name__} at {where}: {exc}", flush=True)
+        progress(args, stage, "failed", error_type=type(exc).__name__, location=where, **stats)
         raise
 
 

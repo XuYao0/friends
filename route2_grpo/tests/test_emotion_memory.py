@@ -5,14 +5,14 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from route2_grpo.emotion_memory.dataset import (
     expected_score, make_pairs, reader_text, shift, utilities, writer_views,
 )
 from route2_grpo.emotion_memory.rewards import active_indices, Feedback
 from route2_grpo.emotion_memory.reader import FrozenReader
-from route2_grpo.emotion_memory.pipeline import parse_args
+from route2_grpo.emotion_memory.pipeline import parse_args, release
 from route2_grpo.history28.retrieval import Index
 
 
@@ -24,6 +24,17 @@ def ballot(a,b,c,d):
 
 
 class LaunchOptions(unittest.TestCase):
+    def test_release_after_file_only_stage(self):
+        torch = Mock()
+        with patch.dict("sys.modules", {"torch": torch}), \
+                patch("route2_grpo.emotion_memory.pipeline.release_cuda") as cleanup:
+            torch.cuda.is_initialized.return_value = False
+            release()
+            cleanup.assert_not_called()
+            torch.cuda.is_initialized.return_value = True
+            release()
+            cleanup.assert_called_once_with()
+
     def test_writer_reuse_is_default(self):
         args = ["train", "--experiment", "061", "--out", "result", "--model", "Qwen3-4B",
                 "--url", "http://127.0.0.1:8061", "--sync"]
