@@ -1,0 +1,178 @@
+"""Zero-shot 28-choice scoring with a local Qwen4 llama-server."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import random
+import string
+from time import monotonic
+from urllib.error import HTTPError
+from urllib.request import build_opener, ProxyHandler, Request
+
+from .frozen_emotion_data import CONDITIONS, load_items, summarize
+
+
+CODES = string.ascii_uppercase + "12"
+PROMPT = (
+    "Identify the primary emotion felt by the speaker of the target utterance "
+    "at that moment. Use the supplied information. Select exactly one of the "
+    "following 28 emotions. Answer with its code only.\n\n"
+)
+OFF = {"reasoning_effort": "off", "enable_thinking": False}
+
+
+def ordered_labels(uid, labels):
+    # All three readings of a line get exactly the same codebook.
+    shuffled = labels.copy()
+    random.Random(f"060/42/{uid}").shuffle(shuffled)
+    return shuffled
+
+
+def messages(codebook, text):
+    options = "\n".join(f"{code} = {label}" for code, label in zip(CODES, codebook))
+    return [{"role": "user", "content": f"{PROMPT}{options}\n\n{text}"}]
+
+
+def call(url, path, payload=None):
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+    request = Request(url + path, data=body, headers={"Content-Type": "application/json"})
+    # Local anonymous research inputs go exclusively to the loopback server.
+    try:
+        with build_opener(ProxyHandler({})).open(request, timeout=240) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        raise RuntimeError(f"{path}: HTTP {exc.code}: {exc.read().decode(errors='replace')}") from exc
+
+
+def render(url, chat):
+    result = call(url, "/apply-template", {"messages": chat, "chat_template_kwargs": OFF})
+    prompt = result["prompt"]
+    if not prompt.rstrip().endswith("<think></think>"):
+        raise ValueError("Qwen4 answer prefix must end in its closed thinking block: " + repr(prompt[-80:]))
+    return prompt
+
+
+def answer_tokens(url, labels):
+    def encode(text):
+        return call(url, "/tokenize", {"content": text, "add_special": False,
+                                       "parse_special": True})["tokens"]
+
+    prefix = render(url, messages(labels, "Target utterance:\nAlex: Hello."))
+    # Verify token boundaries at the actual answer position, including any whitespace.
+    ids = encode(prefix)
+    codes = []
+    for code in CODES:
+        with_answer = encode(prefix + code)
+        if with_answer[:-1] != ids:
+            raise ValueError(f"Option {code} is not one token at the answer position")
+        codes.append(with_answer[-1])
+    if len(set(codes)) != len(CODES):
+        raise ValueError("Option codes must have distinct token IDs")
+    return codes
+
+
+def score_item(item, labels, token_ids, url):
+    uid = item["id"]
+    codebook = ordered_labels(uid, labels)
+    reading = {}
+    for condition in CONDITIONS:
+        chat = messages(codebook, item["texts"][condition])
+        prompt = render(url, chat)
+        # A common offset preserves all odds between our 28 codes, while ensuring
+        # llama-server returns even low-ranked codes. Disable all truncation samplers.
+        request = {"prompt": prompt, "n_predict": 1, "temperature": 1.0,
+                   "samplers": ["temperature"], "post_sampling_probs": True,
+                   "logit_bias": [[token, 80.0] for token in token_ids],
+                   "n_probs": len(CODES), "stream": False, "seed": 42, "cache_prompt": True}
+        raw = call(url, "/completion", request)
+        if raw.get("truncated") or len(raw["completion_probabilities"]) != 1:
+            raise ValueError(f"{uid}/{condition}: truncated prompt or missing answer distribution")
+        candidates = raw["completion_probabilities"][0]["top_probs"]
+        probs = {row["id"]: row["prob"] for row in candidates}
+        if set(probs) != set(token_ids) or not all(math.isfinite(p) and p > 0 for p in probs.values()):
+            raise ValueError(f"{uid}/{condition}: missing option or invalid probability")
+        total = math.fsum(probs.values())
+        by_label = {label: math.log(probs[t] / total) for label, t in zip(codebook, token_ids)}
+        reading[condition] = {"messages": chat, "request": request, "response": raw,
+                              "pred": max(by_label, key=by_label.get),
+                              "logp": [by_label[label] for label in labels]}
+    return {"id": uid, "codebook": codebook, "conditions": reading}
+
+
+def store(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:8060")
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args()
+    from urllib.parse import urlsplit
+    if urlsplit(args.url).hostname not in {"127.0.0.1", "localhost", "::1"}:
+        parser.error("--url must point to the local inference server")
+    labels_file = args.data.parent / "summary.json"
+    labels = json.loads(labels_file.read_text())["labels"]
+    items = load_items(args.data)
+    if len(labels) != len(CODES) or len(set(labels)) != len(CODES) or len(items) != 339:
+        raise ValueError("Expected the frozen 339-utterance, 28-emotion dataset")
+    out = args.out
+    receipts = out / "items"
+    receipts.mkdir(parents=True, exist_ok=True)
+    props = call(args.url, "/props")
+    token_ids = answer_tokens(args.url, labels)
+    manifest = {"model": "Qwen4-35B-A3B", "quantization": "Q8_0",
+                "model_file": Path(props["model_path"]).name, "build": props.get("build_info"),
+                "gguf_revision": "a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11",
+                "labels": labels, "code_tokens": dict(zip(CODES, token_ids)), "thinking": OFF,
+                "seed": 42, "conditions": list(CONDITIONS),
+                "sha256": {p.name: sha256(p.read_bytes()).hexdigest() for p in (
+                    args.data / "inputs.jsonl", args.data / "votes.jsonl", labels_file,
+                    Path(__file__), Path(__file__).with_name("frozen_emotion_data.py"))}}
+    if manifest["model_file"] != "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf":
+        raise ValueError(f"Unexpected loaded model: {manifest['model_file']}")
+    manifest_path = out / "source.json"
+    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
+        raise ValueError("Existing results have different model, code, or data. Choose a new output directory.")
+    store(manifest_path, manifest)
+    predictions = {}
+    remaining = []
+    for item in items:
+        uid = item["id"]
+        path = receipts / f"{uid}.json"
+        if not path.is_file():
+            remaining.append(item)
+            continue
+        saved = json.loads(path.read_text())
+        if saved["id"] != uid:
+            raise ValueError(f"Wrong ID in {path}")
+        predictions[uid] = {arm: saved["conditions"][arm]["logp"] for arm in CONDITIONS}
+    print(f"Qwen4 Q8_0: {len(predictions)}/339 completed; {len(remaining)} remaining", flush=True)
+    start = monotonic()
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        tasks = [pool.submit(score_item, item, labels, token_ids, args.url) for item in remaining]
+        try:
+            for i, future in enumerate(as_completed(tasks), 1):
+                record = future.result()
+                uid = record["id"]
+                store(receipts / f"{uid}.json", record)
+                predictions[uid] = {arm: record["conditions"][arm]["logp"] for arm in CONDITIONS}
+                if i == 1 or i % 10 == 0 or i == len(tasks):
+                    print(f"{len(predictions)}/339; {3*i/(monotonic()-start):.2f} inputs/s", flush=True)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            raise
+    report = summarize(items, predictions, labels)
+    store(out / "metrics.json", report)
+    print(json.dumps(report, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()
