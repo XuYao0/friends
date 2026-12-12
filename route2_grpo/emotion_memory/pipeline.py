@@ -262,6 +262,40 @@ class Experiment(Qwen3):
             print("061 training complete. No test answer was used.", flush=True)
 
 
+def check_dependencies(parent):
+    """Inspect the actual training interpreter before hashing files or starting A3B."""
+    import inspect
+    import sys
+    import torch
+    from peft import PeftModel
+    from torch.utils.checkpoint import checkpoint
+    from transformers.generation.utils import GenerationMixin
+    from . import actors, optimize  # Import the training path without loading weights.
+
+    packages = ("torch", "transformers", "peft", "accelerate", "tokenizers", "numpy", "safetensors")
+    versions = {name: importlib.metadata.version(name) for name in packages}
+    print("061 Python", sys.version.split()[0], "Torch CUDA", torch.version.cuda, versions, flush=True)
+    record = parent / "server_result/reward-training/inputs.json"
+    if record.is_file():
+        previous = load(record)["deps"]
+        changes = {n: (v, versions[n]) for n, v in previous.items() if n in versions and versions[n] != v}
+        print("061 version differences from 058 (old, current)", changes, flush=True)
+    checks = (
+        (GenerationMixin.generate, "use_model_defaults"),
+        (PeftModel.from_pretrained, "is_trainable"),
+        (PeftModel.save_pretrained, "save_embedding_layers"),
+        (checkpoint, "use_reentrant"),
+        (torch.load, "weights_only"),
+        (actors.supervise_actions, "role"),
+        (optimize.grpo_loss, "weights"),
+    )
+    for function, name in checks:
+        params = inspect.signature(function).parameters
+        if name not in params and not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            raise RuntimeError(f"061 incompatible API: {function.__qualname__} lacks {name}")
+    print("061 dependency interfaces OK", flush=True)
+
+
 def validate(a):
     import torch
     from transformers import AutoTokenizer
@@ -269,6 +303,7 @@ def validate(a):
     if torch.cuda.device_count() != 1 or not torch.cuda.is_bf16_supported():
         raise RuntimeError("Expose exactly one BF16 policy GPU to Python")
     parent = next(a.experiment.parent.glob("058_Friends*/data")).parent
+    check_dependencies(parent)
     print("061 checking Qwen3-4B files on disk (SHA-256)", flush=True)
     check_files(a.model, load(parent / "base_model.json"))
     inputs(parent / "data")
