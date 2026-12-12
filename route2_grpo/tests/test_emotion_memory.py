@@ -12,6 +12,7 @@ from route2_grpo.emotion_memory.dataset import (
 )
 from route2_grpo.emotion_memory.rewards import active_indices, Feedback
 from route2_grpo.emotion_memory.reader import FrozenReader
+from route2_grpo.emotion_memory.pipeline import parse_args
 from route2_grpo.history28.retrieval import Index
 
 
@@ -20,6 +21,14 @@ def ballot(a,b,c,d):
         return dict(primary=primary, secondary=[])
     return dict(id="example", sources=["old"], local=dict(sol=cast(a), gemini=cast(b)),
                 history=dict(sol=cast(c), gemini=cast(d)))
+
+
+class LaunchOptions(unittest.TestCase):
+    def test_writer_reuse_is_default(self):
+        args = ["train", "--experiment", "061", "--out", "result", "--model", "Qwen3-4B",
+                "--url", "http://127.0.0.1:8061", "--sync"]
+        self.assertFalse(parse_args(args).fresh_writer)
+        self.assertTrue(parse_args(args + ["--fresh-writer"]).fresh_writer)
 
 
 class Contracts(unittest.TestCase):

@@ -260,6 +260,7 @@ def validate(a):
     if torch.cuda.device_count() != 1 or not torch.cuda.is_bf16_supported():
         raise RuntimeError("Expose exactly one BF16 policy GPU to Python")
     parent = next(a.experiment.parent.glob("058_Friends*/data")).parent
+    print("061 checking Qwen3-4B files on disk (SHA-256)", flush=True)
     check_files(a.model, load(parent / "base_model.json"))
     inputs(parent / "data")
     print("policy", torch.cuda.get_device_name(), torch.__version__, "peft", peft.__version__,
@@ -267,7 +268,7 @@ def validate(a):
           "tokenizer", AutoTokenizer.from_pretrained(a.model, local_files_only=True).__class__.__name__)
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("check", "train", "eval", "export", "baselines"))
     for arg in ("experiment", "out", "model"):
@@ -277,11 +278,13 @@ def main():
     p.add_argument("--pairing", choices=("main", "random"), default="main")
     p.add_argument("--steps", type=int, default=64)
     p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--fresh-writer", action="store_true",
+                   help="Train Writer SFT from scratch instead of reusing the verified 058 adapter")
     p.add_argument("--micro", type=int, default=2)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--patience", type=int, default=8, help="0 disables the zero-update guard")
     p.add_argument("--sync", action="store_true", help="Publish the status JSON only")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if min(args.steps, args.epochs, args.micro, args.workers) <= 0 or args.patience < 0:
         p.error("Invalid training budget")
     if args.through and args.action != "train":
@@ -289,6 +292,11 @@ def main():
     if args.pairing == "random" and (args.action not in ("train", "eval") or
                                      args.through not in (None, "writer_grpo", "bank")):
         p.error("The random control reuses both SFT policies and the main Retriever")
+    return args
+
+
+def main():
+    args = parse_args()
     if args.action == "check":
         validate(args)
         return
