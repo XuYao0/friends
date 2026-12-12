@@ -249,7 +249,7 @@ class Pipeline:
         training = dict(micro=self.config["micro"], budget=self.config["train_tokens"])
         if stage in ("writer_sft", "retriever_sft"):
             set_seed(42)
-            supervise_actions(self.make(), self.tok, self.examples[role], dest,
+            supervise_actions(self.make(), self.tok, self.examples[role], dest, role=role,
                               epochs=self.args.epochs, **training)
             return
         index = Index(self.scenes, self.bank("sft")[0])

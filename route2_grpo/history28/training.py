@@ -73,16 +73,23 @@ class Updates:
               f"{self.tokens/elapsed:.1f} tokens/s", "updated", update, stats, flush=True)
 
 
-def supervise_actions(model, tok, examples, out, *, epochs, micro, budget, effective=16):
-    """Teacher-force the entire assistant reply. Each example has equal weight."""
+def supervise_actions(model, tok, examples, out, *, role, epochs, micro, budget, effective=16):
+    """Weight Writer replies equally and Retriever response tokens equally."""
+    if role not in ("writer", "retriever"):
+        raise ValueError(f"Unknown SFT role {role}")
     update = Updates(model, out, 1e-4)
     for group in schedule(examples, effective, epochs=epochs):
         lengths = [len(t.prompt) + len(t.response) for t in group]
+        # Normalize once per optimizer update, including every microbatch and EOS.
+        response_tokens = sum(len(t.response) for t in group)
         loss_sum = 0.0
         for positions in batches(lengths, micro, budget):
             args = action_batch([group[i] for i in positions], tok.pad_token_id, update.device)
             lp = action_logps(model, *args)
-            loss = -(lp.sum(-1) / args[2].sum(-1)).sum() / len(group)
+            if role == "retriever":
+                loss = -lp.sum() / response_tokens
+            else:
+                loss = -(lp.sum(-1) / args[2].sum(-1)).sum() / len(group)
             loss.backward()
             loss_sum += float(loss.detach())
         update.record(len(group), sum(lengths), assistant_nll=loss_sum)
