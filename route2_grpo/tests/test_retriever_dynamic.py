@@ -82,7 +82,9 @@ class DynamicTest(unittest.TestCase):
             with patch.object(pipe, "progress", side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
                     dynamic.train(pipe, dest)
-            stats = dynamic.train(pipe, dest)
+            feedback = dynamic.Feedback(self.corpus, self)
+            with patch.object(dynamic, "Feedback", side_effect=AssertionError("Reward override lost")):
+                stats = dynamic.train(pipe, dest, feedback=feedback)
             self.assertFalse(stats["target_reached"])
             self.assertEqual(stats["groups"], 9)
             self.assertEqual(stats["active_groups"], 7)

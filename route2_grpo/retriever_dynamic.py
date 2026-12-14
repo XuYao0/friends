@@ -80,7 +80,8 @@ def credit(groups, audit, step):
     return active, rollouts
 
 
-def train(pipe, dest):
+def train(pipe, dest, *, feedback=None):
+    """By default use the 063 ballots. Subsequent runs may supply their own reward."""
     from transformers import set_seed
     from .emotion_memory import actors
     from .emotion_memory.dataset import SEED
@@ -94,7 +95,8 @@ def train(pipe, dest):
     micro = min(load(sft / "batch.json")["micro"], 2)
     model = pipe.make(sft / "adapter")
     reference = pipe.make(sft / "adapter", train=False)
-    feedback = Feedback(pipe.corpus, pipe.reader)
+    if feedback is None:
+        feedback = Feedback(pipe.corpus, pipe.reader)
     order = [row for chunk in schedule(pipe.corpus.train, PER_UPDATE) for row in chunk]
     set_seed(SEED)
     update = Updates(model, dest, 5e-6)
