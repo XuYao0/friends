@@ -60,7 +60,9 @@ def _backward(model, reference, turns, active, tok, update, micro, beta):
 
 
 def optimize(role, model, reference, tok, items, feedback, folder, *, steps, micro, batch, patience, report,
-             smoke=False):
+             smoke=False, ordered=False):
+    if ordered and len(items) < steps * PROMPTS:
+        raise ValueError("Fixed GRPO order is too short for the requested batches")
     set_seed(SEED)
     reference.eval().requires_grad_(False)
     resume = folder / "resume.pt"
@@ -78,7 +80,9 @@ def optimize(role, model, reference, tok, items, feedback, folder, *, steps, mic
     offset = update.step
     if patience and stats["stagnant"] >= patience:
         raise RuntimeError(f"{role} paused for inspection. Check updates.json and batches/.")
-    for step, rows in enumerate(schedule(items, PROMPTS, steps=steps), start=1):
+    plan = ((items[i:i + PROMPTS] for i in range(0, steps * PROMPTS, PROMPTS))
+            if ordered else schedule(items, PROMPTS, steps=steps))
+    for step, rows in enumerate(plan, start=1):
         if step <= offset:
             continue
         prompts = [prompt(tok, role, r) for r in rows]

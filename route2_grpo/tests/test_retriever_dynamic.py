@@ -1,4 +1,4 @@
-"""063 dynamic GRPO. Exercise refill, sample weights and recovery without a GPU."""
+"""063/102 GRPO. Exercise refill, sample weights and recovery without a GPU."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -26,7 +26,8 @@ class DynamicTest(unittest.TestCase):
 
     def batch(self, inputs):
         self.calls.extend(inputs)
-        return [dict(id=uid, probs=[0.9, 0.1] if "background:" in text else [0.1, 0.9])
+        return [dict(id=uid, receipt=text, pred=int("background:" not in text),
+                     probs=[0.9, 0.1] if "background:" in text else [0.1, 0.9])
                 for uid, text in inputs]
 
     def sample(self, chunk):
@@ -51,6 +52,12 @@ class DynamicTest(unittest.TestCase):
         self.assertEqual(len(tail), 3)
 
     def test_resume_and_cap(self):
+        self.run_with_resume(None)
+
+    def test_same_order_after_resume(self):
+        self.run_with_resume(self.items[::-1])
+
+    def run_with_resume(self, order):
         import torch
         from route2_grpo.emotion_memory import actors, optimize
         def make(*args, **kwargs):
@@ -81,17 +88,31 @@ class DynamicTest(unittest.TestCase):
             dest.mkdir()
             with patch.object(pipe, "progress", side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
-                    dynamic.train(pipe, dest)
+                    dynamic.train(pipe, dest, order=order)
             feedback = dynamic.Feedback(self.corpus, self)
             with patch.object(dynamic, "Feedback", side_effect=AssertionError("Reward override lost")):
-                stats = dynamic.train(pipe, dest, feedback=feedback)
+                stats = dynamic.train(pipe, dest, feedback=feedback, order=order)
             self.assertFalse(stats["target_reached"])
             self.assertEqual(stats["groups"], 9)
             self.assertEqual(stats["active_groups"], 7)
             self.assertEqual(stats["updates"], 2)
             self.assertEqual(len(rows(dest / "steps.jsonl")), 2)
             self.assertEqual(len(rows(dest / "rollouts.jsonl")), 36)
-            self.assertEqual(len({r["id"] for r in rows(dest / "credit.jsonl")}), 9)
+            ids = [r["id"] for r in rows(dest / "credit.jsonl")]
+            self.assertEqual(len(set(ids)), 9)
+            if order is not None:
+                self.assertEqual(ids, [r["id"] for r in order])
+                original = root / "retriever_grpo"
+                with patch.object(optimize, "generate_rows", gen), \
+                        patch.object(optimize, "prompt", lambda tok, role, r: r):
+                    def run(report):
+                        optimize.optimize("retriever", make(), make(), None, order, feedback, original,
+                                          ordered=True, steps=2, micro=1, batch=8, patience=8, report=report)
+                    with patch.object(pipe, "progress", side_effect=InterruptedError):
+                        with self.assertRaises(InterruptedError):
+                            run(pipe.progress)
+                    run(pipe.progress)
+                self.assertEqual([r["id"] for r in rows(original / "credit.jsonl")], ids[:8])
 
 
 if __name__ == "__main__":
