@@ -59,7 +59,8 @@ def _backward(model, reference, turns, active, tok, update, micro, beta):
     return loss_sum
 
 
-def optimize(role, model, reference, tok, items, feedback, folder, *, steps, micro, batch, patience, report):
+def optimize(role, model, reference, tok, items, feedback, folder, *, steps, micro, batch, patience, report,
+             smoke=False):
     set_seed(SEED)
     reference.eval().requires_grad_(False)
     resume = folder / "resume.pt"
@@ -130,9 +131,15 @@ def optimize(role, model, reference, tok, items, feedback, folder, *, steps, mic
               f"active groups, ETA {elapsed/(step-offset)*(steps-step)/60:.1f} min", flush=True)
         if stop:
             raise RuntimeError(f"{role}: {patience} consecutive batches without updates, stopping before next stage")
-    if not update.updates:
+    if update.updates:
+        model.save_pretrained(folder / "adapter", safe_serialization=True, save_embedding_layers=False)
+    elif smoke and stats["ties"]:
+        # At least one group had two valid outputs. Keep the diagnostics, never export
+        # unchanged SFT weights as a trained GRPO adapter.
+        print(f"{role} smoke: scoring ran but no update passed the reward gap. "
+              "No GRPO adapter saved.", flush=True)
+    else:
         raise RuntimeError(f"{role} had no useful update")
-    model.save_pretrained(folder / "adapter", safe_serialization=True, save_embedding_layers=False)
     for key in ("rollouts", "credit"):
         with (folder / f"{key}.jsonl").open("w", encoding="utf-8") as stream:
             for i in range(1, steps + 1):

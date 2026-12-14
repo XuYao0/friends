@@ -42,8 +42,12 @@ class Feedback:
                 questions = []
                 for qid in self.pairs[uid]:
                     q = self.questions[qid]
-                    query = self.background[qid]["query"]
-                    other = self.index.search(q, query) if query is not None else []
+                    # In 101 the pairing directly supplies the only candidate scene.
+                    if self.index is None and self.background is None:
+                        other = []
+                    else:
+                        query = self.background[qid]["query"]
+                        other = self.index.search(q, query) if query is not None else []
                     views = writer_views(row, q, ["SKIP"] + [a["summary"] for a in group], other)
                     skip = add(q, views[0])
                     candidates = [add(q, v) if a["valid"] else None

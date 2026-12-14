@@ -104,6 +104,22 @@ class Contracts(unittest.TestCase):
         self.assertLess(text.index("new"),text.index("alpha"))
         self.assertEqual([x["id"] for x in b],["other"])
 
+    def test_paired_writer_without_retrieval(self):
+        reader = Mock()
+        reader.batch.side_effect = lambda reqs: [dict(id=uid, probs=[1., 0.]) for uid, _ in reqs]
+        feedback = Feedback(reader, ["x", "y"], self.train, self.votes, None, pairs={"old": ["a", "b"]})
+        group = [dict(summary="candidate only", valid=True), dict(summary="SKIP", valid=True),
+                 dict(summary="invalid", valid=False)]
+        result, = feedback(self.scenes[:1], [group])
+        requests = reader.batch.call_args.args[0]
+        self.assertEqual(result["rewards"], [.5, .5, None])
+        self.assertEqual(len(requests), 6)
+        for i, q in enumerate(self.train[:2]):
+            local = reader_text(q, [])
+            self.assertEqual(requests[3*i:3*i+3], [(q["id"], local),
+                             (q["id"], "Earlier scenes:\ncandidate only\n\n" + local),
+                             (q["id"], local)])
+
     def test_a3b_receipt_and_cache(self):
         name = "route2_grpo.emotion_memory.reader."
         calls = Counter()
